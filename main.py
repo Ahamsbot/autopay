@@ -18,6 +18,7 @@ import re
 import sqlite3
 import time
 import uuid
+import os
 from urllib.parse import quote
 
 import aiohttp
@@ -35,7 +36,7 @@ from aiogram.types import (
 )
 
 # ============================ CONFIG ============================
-BOT_TOKEN = "9050921094:AAEwBnRzomwDV-Ph8ZXfB8RvwG-TOsp7KtQ"
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_IDS = [6506909666,7406941871]          # owner(s): sab permission + admins add/edit/remove sirf inhe
 DB_PATH = "bot.db"
 ORDER_EXPIRY_MIN = 10            # UPI order expiry (minutes)
