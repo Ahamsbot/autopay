@@ -54,6 +54,9 @@ DEFAULTS = {
     "manual_upi": "",                              # manual mode: apni UPI ID
     "manual_name": "",                             # manual mode: payee name
     "manual_qr": "",                               # manual mode: uploaded QR image (file_id)
+    "manual_upi2": "",                             # 2nd upi (shown only after "qr not working")
+    "manual_name2": "",
+    "manual_qr2": "",
     "manual_desc": "",                             # manual mode: custom description shown under the QR
     "auto_utr": "1",                               # screenshot -> auto detect UTR (1 = on)
     "ocr_key": "",                                 # ocr.space API key (free: https://ocr.space/ocrapi/freekey)
@@ -139,7 +142,8 @@ def init_db():
     ex("""CREATE TABLE IF NOT EXISTS manual_payments(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
           kind TEXT, product_id INTEGER, coupon_id INTEGER, amount REAL, utr TEXT, photo TEXT,
           status TEXT, chat_id INTEGER, ts INTEGER, reviewer INTEGER)""")
-    for col, ddl in (("log_chat", "INTEGER"), ("log_msg", "INTEGER"), ("via", "TEXT DEFAULT 'typed'")):
+    for col, ddl in (("log_chat", "INTEGER"), ("log_msg", "INTEGER"), ("via", "TEXT DEFAULT 'typed'"),
+                     ("slot", "INTEGER DEFAULT 1")):
         try:
             ex(f"ALTER TABLE manual_payments ADD COLUMN {col} {ddl}")      # upgrade old db
         except sqlite3.OperationalError:
@@ -448,6 +452,7 @@ def mp_log_caption(mp, status, by="") -> str:
            f"{coupon_line(mp['coupon_id'])}"
            f"🔢 utr: <code>{esc(mp['utr'])}</code>\n"
            f"🔎 {via}\n"
+           f"🏦 upi {mp['slot'] or 1}\n"
            f"🕒 {time.strftime('%d %b %Y, %I:%M %p', time.localtime(mp['ts']))}")
     if by and status in ("approved", "rejected"):
         cap += (f"\n{LINE}\n{'✅ approved' if status == 'approved' else '❌ rejected'} by {esc(by)}"
@@ -742,26 +747,35 @@ def calc(p, cid):
     return pct, price, stars
 
 
+DEFAULT_LINK_LABEL = "Demo Video"
+
+
 def link_lines(pid) -> str:
     rows = q("SELECT * FROM media WHERE product_id=? AND role='preview' AND kind='link' ORDER BY id", (pid,))
-    return "\n".join(f'<a href="{esc(r["data"])}">{esc(r["caption"])}</a>' for r in rows)
+    out = []
+    for r in rows:
+        lbl = (r["caption"] or "").strip()
+        if not lbl or "click ➤ preview" in lbl.lower():        # purana default label -> naya
+            lbl = DEFAULT_LINK_LABEL
+        out.append(f'❤️‍🔥 Preview 👉 <b><a href="{esc(r["data"])}">{esc(lbl)}</a></b>')
+    return "\n".join(out)
 
 
 def product_text(p) -> str:
-    t = "━━━━━༺⚜༻━━━━━\n\n"
-    t += f"✅ <b>{esc(p['name'])}</b>\n"
-    if p["mrp"] and p["mrp"] > p["price"]:
-        t += f"💰 Offer 👉 {inr(p['price'])} ✅ <s>{inr(p['mrp'])}</s> ❌\n"
-    else:
-        t += f"💰 Price 👉 {inr(p['price'])} ✅\n"
+    """Name / price / stars auto-formatted inside one box (blockquote); description in its own box."""
+    top = "━━━━━༺⚜༻━━━━━"
+    price = (f"💰 <b>Offer</b> 👉 <b>{inr(p['price'])}</b> ✅ <s>{inr(p['mrp'])}</s> ❌"
+             if p["mrp"] and p["mrp"] > p["price"] else f"💰 <b>Price</b> 👉 <b>{inr(p['price'])}</b> ✅")
+    box = f"✅ <b>{esc(p['name'])}</b>\n{price}"
     if p["stars"]:
-        t += f"⭐ Stars 👉 {p['stars']}\n"
+        box += f"\n⭐ <b>Stars</b> 👉 <b>{p['stars']}</b>"
+    t = f"{top}\n\n<blockquote>{box}</blockquote>\n"
     if p["description"]:
-        t += f"\n{esc(p['description'])}\n"
+        t += f"\n<blockquote>{esc(p['description'])}</blockquote>\n"
     links = link_lines(p["id"])
     if links:
         t += f"\n{links}\n"
-    t += "\n━━━━━༺⚜༻━━━━━"
+    t += f"\n{top}"
     return t
 
 
@@ -853,6 +867,7 @@ def mp_caption(mp, status_line="") -> str:
     cap = (f"🧾 <b>manual payment #{mp['id']}</b>\n"
            f"👤 {esc(u['name'] if u else '?')} (<code>{mp['user_id']}</code>)\n"
            f"🛍 {esc(what)}\n💰 {inr(mp['amount'])}\n🔢 utr: <code>{esc(mp['utr'])}</code>\n"
+           f"🏦 upi {mp['slot'] or 1}\n"
            f"🕒 {time.strftime('%d %b %H:%M', time.localtime(mp['ts']))}")
     if status_line:
         cap += f"\n\n{status_line}"
@@ -869,14 +884,28 @@ async def send_mp_card(chat_id, mp):
         log.warning("mp card fail %s: %s", chat_id, e)
 
 
-async def start_manual(uid, chat_id, amount, kind, pid, cid, state: FSMContext):
-    upi, name, qr_id = get_s("manual_upi"), get_s("manual_name") or "Shop", get_s("manual_qr")
-    if not upi and not qr_id:
+def slot_cfg(n):
+    sfx = "" if n == 1 else "2"
+    return {"upi": get_s("manual_upi" + sfx), "qr": get_s("manual_qr" + sfx),
+            "name": get_s("manual_name" + sfx) or get_s("manual_name") or "Shop"}
+
+
+def slot_ok(n):
+    c = slot_cfg(n)
+    return bool(c["upi"] or c["qr"])
+
+
+async def start_manual(uid, chat_id, amount, kind, pid, cid, state: FSMContext, force_slot=None):
+    # user ko hamesha pehla (upi 1) QR dikhta hai. upi 2 sirf "qr not working" dabane par (force_slot=2)
+    slot = force_slot or (1 if slot_ok(1) else (2 if slot_ok(2) else None))
+    if slot is None:
         return await say(chat_id, "❌ manual payment is not set up yet. please contact support.",
                          kb(support_row()) if support_row() else None)
+    cfg = slot_cfg(slot)
+    upi, name, qr_id = cfg["upi"], cfg["name"], cfg["qr"]
     await state.clear()
     await state.set_state(US.shot)
-    await state.update_data(kind=kind, pid=pid, cid=cid, amount=float(amount))
+    await state.update_data(kind=kind, pid=pid, cid=cid, amount=float(amount), slot=slot)
     desc = get_s("manual_desc").strip()
     caption = (f"🧾 <b>manual payment</b>\n\n💰 pay exactly: <b>{inr(amount)}</b>\n"
                + (f"🏦 upi id: <code>{esc(upi)}</code>\n" if upi else "")
@@ -885,9 +914,16 @@ async def start_manual(uid, chat_id, amount, kind, pid, cid, state: FSMContext):
                  "2️⃣ send the payment <b>screenshot</b> here 📸\n"
                  "3️⃣ utr / transaction id is detected automatically ✅\n\n"
                  "your order activates after admin approval ✅")
-    cancel_btn = B("❌ cancel", "mx", "danger")
-    sr = support_row("success")
-    markup = kb([cancel_btn] + (sr or []))
+    # layout:  [ qr not working | payment done ]
+    #          [ cancel         | support      ]
+    first_slot = 1 if slot_ok(1) else 2
+    other = 2 if slot == 1 else 1
+    top = []
+    if slot == first_slot and slot_ok(other):          # 2nd qr par ye button dobara nahi aata
+        top.append(B("⚠️ qr not working", "qnw", "primary"))
+    top.append(B("✅ payment done", "pdn", "success"))
+    bottom = [B("❌ cancel", "mx", "danger")] + (support_row("primary") or [])
+    markup = kb(top, bottom)
     photo = None
     if upi:
         link = f"upi://pay?pa={quote(upi, safe='')}&pn={quote(name, safe='')}&am={float(amount):.2f}&cu=INR"
@@ -915,21 +951,23 @@ class QRLoader:
              "⚡ almost ready, hold on"]
     SPIN = "◐◓◑◒"
 
-    def __init__(self, chat_id):
+    def __init__(self, chat_id, title=None, steps=None):
         self.chat_id, self.msg, self.task = chat_id, None, None
+        self.title = title or "QR Code / Scanner preparing…"
+        self.steps = steps or self.STEPS
 
     def _text(self, i):
         pct = min(92, 8 + i * 11)
         filled = pct // 10
         bar = "▰" * filled + "▱" * (10 - filled)
-        step = self.STEPS[min(i // 2, len(self.STEPS) - 1)]
-        return (f"{self.SPIN[i % 4]} <b>QR Code / Scanner preparing…</b>\n\n"
-                f"{bar}  <b>{pct}%</b>\n{step}\n\n"
-                "<i>please wait, do not tap again ✨</i>")
+        step = self.steps[min(i // 2, len(self.steps) - 1)]
+        head = f"{self.SPIN[i % 4]} <b>{self.title}</b>\n\n"      # title raw -> CAPITAL bold = bada dikhta hai
+        body = sc(f"{bar}  <b>{pct}%</b>\n{step}\n\n<i>please wait, do not tap again ✨</i>")
+        return head + body
 
     async def start(self):
         try:
-            self.msg = await bot.send_message(self.chat_id, sc(self._text(0)))
+            self.msg = await bot.send_message(self.chat_id, self._text(0))
         except Exception as e:
             log.warning("loader send fail: %s", e)
             return
@@ -940,7 +978,7 @@ class QRLoader:
         while True:
             await asyncio.sleep(0.9)
             try:
-                await self.msg.edit_text(sc(self._text(i)))
+                await self.msg.edit_text(self._text(i))
             except Exception:
                 pass
             i += 1
@@ -1057,6 +1095,18 @@ async def m_wallet(m: Message, state: FSMContext):
     await wallet_view(m)
 
 
+@user.message(Command("product", "products"))
+async def cmd_product(m: Message, state: FSMContext):
+    await state.clear()
+    ensure_user(m.from_user)
+    await products_view(m)
+
+
+@user.message(Command("refer"))
+async def cmd_refer(m: Message, state: FSMContext):
+    await m_refer(m, state)
+
+
 @user.message(F.text == T["ref"])
 async def m_refer(m: Message, state: FSMContext):
     await state.clear()
@@ -1064,7 +1114,7 @@ async def m_refer(m: Message, state: FSMContext):
     me = await bot.get_me()
     u = q("SELECT refs FROM users WHERE id=?", (m.from_user.id,), one=True)
     link = f"https://t.me/{me.username}?start=ref_{m.from_user.id}"
-    await show(m, f"🎁 <b>refer & earn</b>\n\nearn <b>{inr(get_s('referral_bonus'))}</b> for every friend "
+    await show(m, f"🎁 <b>refer & earn</b> 💸\n\nearn <b>{inr(get_s('referral_bonus'))}</b> for every friend "
                   f"who joins with your link!\n\n👥 your referrals: {u['refs']}\n\n🔗 your link:\n{link}")
 
 
@@ -1466,7 +1516,7 @@ async def submit_manual(m: Message, state: FSMContext, d: dict, utr: str, via: s
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
              (m.from_user.id, d["kind"], d["pid"], d["cid"], d["amount"], utr,
               d["photo"], "pending", m.chat.id, int(time.time()))).lastrowid
-    ex("UPDATE manual_payments SET via=? WHERE id=?", (via, mid))
+    ex("UPDATE manual_payments SET via=?, slot=? WHERE id=?", (via, int(d.get("slot") or 1), mid))
     await state.clear()
     bg(log_manual_new(mid))
     sr = support_row()
@@ -1600,6 +1650,54 @@ async def c_utr_help_close(c: CallbackQuery):
     except Exception:
         pass
     await c.answer()
+
+
+_pdn_last = {}
+
+
+@user.callback_query(F.data == "pdn")
+async def c_payment_done(c: CallbackQuery):
+    """'Payment done' optional hai - bas qr description / next-step message bhejta hai."""
+    uid, now = c.from_user.id, time.time()
+    await c.answer()
+    if now - _pdn_last.get(uid, 0) < 5:          # baar baar dabane par ignore
+        return
+    _pdn_last[uid] = now
+    desc = get_s("manual_desc").strip()
+    text = esc(desc) if desc else ("📸 send your payment <b>screenshot</b> here.\n"
+                                   "utr / transaction id is detected automatically ✅")
+    await say(c.message.chat.id, text)
+
+
+@user.callback_query(F.data == "qnw")
+async def c_qr_not_working(c: CallbackQuery, state: FSMContext):
+    uid = c.from_user.id
+    d = await state.get_data()
+    if "kind" not in d or "amount" not in d:
+        return await c.answer(sc("session expired, please start the payment again"), show_alert=True)
+    other = 2 if int(d.get("slot") or 1) == 1 else 1
+    if not slot_ok(other):
+        return await c.answer(sc("another qr is not available, please contact support"), show_alert=True)
+    if uid in _qr_busy:
+        return await c.answer(sc("⏳ your qr is being prepared, please wait..."))
+    _qr_busy.add(uid)
+    await c.answer()
+    chat_id = c.message.chat.id
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    loader = QRLoader(chat_id, title="🔄 2ND FRESH QR GENERATING…",
+                      steps=["🧹 closing the old qr", "♻️ creating your 2nd fresh qr",
+                             "🔐 securing your payment", "⚡ almost ready, hold on"])
+    await loader.start()
+    try:
+        await start_manual(uid, chat_id, d["amount"], d["kind"], d["pid"], d["cid"], state, force_slot=other)
+        if d.get("utr"):                         # user ne pehle utr type kiya tha to wo na khoye
+            await state.update_data(utr=d["utr"])
+    finally:
+        await loader.stop()
+        _qr_busy.discard(uid)
 
 
 @user.callback_query(F.data == "mx")
@@ -2031,10 +2129,10 @@ def parse_link(text):
     if "|" in text:
         label, url = [x.strip() for x in text.split("|", 1)]
     else:
-        label, url = "🎬 Click ➤ Preview", text
+        label, url = DEFAULT_LINK_LABEL, text
     if not re.fullmatch(r"(https?://|tg://)\S+", url):
         return None
-    return (label or "🎬 Click ➤ Preview"), url
+    return (label or DEFAULT_LINK_LABEL), url
 
 
 async def ask_collect(ev, state, role, flow):
@@ -2046,8 +2144,9 @@ async def ask_collect(ev, state, role, flow):
         ttl = max(1, int(float(get_s("preview_ttl"))) // 60)
         text = ("🖼 send <b>preview</b> items:\n"
                 "• photos / videos (shown behind the 🖼 preview button)\n"
-                "• links as <code>label | https://link</code> (shown as clickable text), e.g.\n"
-                "<code>🎬 Click ➤ Demo Videos | https://t.me/xyz</code>\n\n"
+                "• links as <code>label | https://link</code> (user sees: ❤️‍🔥 Preview 👉 <b>label</b>, clickable), e.g.\n"
+                "<code>Demo Video | https://t.me/xyz</code>\n"
+                "(only a link = label becomes <b>Demo Video</b>)\n\n"
                 f"photos/videos auto-delete from the user chat after {ttl} min.\n\n"
                 f"added so far: {n}\npress done when finished" + (" or skip." if flow == "new" else "."))
         rows = [[B("✅ done", "x_done", "success")]]
@@ -2533,6 +2632,10 @@ async def pay_view(ev):
             f"payee name: <code>{esc(get_s('manual_name') or 'not set')}</code>\n"
             f"qr image: {'✅ uploaded' if get_s('manual_qr') else '❌ not set'}\n"
             f"qr description: <code>{esc((get_s('manual_desc') or 'not set')[:80])}</code>\n\n"
+            "<b>2nd upi</b> (sirf 'qr not working' dabane par dikhta hai)\n"
+            f"upi id: <code>{esc(get_s('manual_upi2') or 'not set')}</code>\n"
+            f"payee name: <code>{esc(get_s('manual_name2') or 'same as upi 1')}</code>\n"
+            f"qr image: {'✅ uploaded' if get_s('manual_qr2') else '❌ not set'}\n\n"
             "<b>utr auto-detect</b>\n"
             f"auto detect from screenshot: {tick(get_s('auto_utr'))}\n"
             f"ocr api key: <code>{esc(mask(get_s('ocr_key')) if get_s('ocr_key') else 'not set (demo key)')}</code>\n"
@@ -2549,6 +2652,8 @@ async def pay_view(ev):
         [B("🏦 upi id", "x_set:manual_upi", "primary"), B("👤 payee name", "x_set:manual_name", "primary")],
         [B("🖼 manual qr image", "x_set:manual_qr", "primary")],
         [B("📝 qr description", "x_set:manual_desc", "primary")],
+        [B("🏦 2nd upi id", "x_set:manual_upi2", "success"), B("👤 2nd name", "x_set:manual_name2", "success")],
+        [B("🖼 2nd qr image", "x_set:manual_qr2", "success")],
         [B(f"🤖 auto utr detect: {tick(get_s('auto_utr'))}", "x_tog:auto_utr", "success"),
          B("🔑 ocr key", "x_set:ocr_key", "primary")],
         [B(f"❓ utr help button: {tick(get_s('utr_help'))}", "x_tog:utr_help", "success"),
@@ -2615,12 +2720,15 @@ SET_HINT = {
     "manual_upi": "e.g. name@bank", "manual_name": "name shown in the upi app",
     "manual_qr": "send your payment QR as a PHOTO (used if no upi id is set)",
     "manual_desc": "text shown under the QR (max 400 chars). send 0 to remove",
+    "manual_upi2": "2nd upi id, e.g. name@bank. send 0 to remove",
+    "manual_name2": "payee name for 2nd upi (0 = same as upi 1)",
+    "manual_qr2": "send 2nd QR as a PHOTO (used only if no 2nd upi id). send text 0 to remove",
     "ocr_key": "ocr.space API key (free at ocr.space/ocrapi/freekey). send 0 to remove",
     "log_manual": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "log_auto": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "utr_help_text": "text shown when user taps 'What is UTR?' - or send a https:// link to open it instead. send 0 for default",
 }
-PAY_KEYS = {"base_url", "api_key", "status_path", "manual_upi", "manual_name", "manual_qr",
+PAY_KEYS = {"manual_upi2", "manual_name2", "manual_qr2", "base_url", "api_key", "status_path", "manual_upi", "manual_name", "manual_qr",
             "manual_desc", "ocr_key", "utr_help_text", "auto_utr", "utr_help", "log_manual", "log_auto"}
 LOG_KEYS = ("log_manual", "log_auto")
 
@@ -2672,7 +2780,7 @@ async def got_setting_photo(m: Message, state: FSMContext):
     key = (await state.get_data())["key"]
     if key in LOG_KEYS:
         return await set_log_channel(m, state, key, (m.caption or "").strip())
-    if key != "manual_qr":
+    if key not in ("manual_qr", "manual_qr2"):
         return await show(m, "❌ send text for this setting.")
     set_s(key, m.photo[-1].file_id)
     await state.clear()
@@ -2687,8 +2795,16 @@ async def got_setting(m: Message, state: FSMContext):
         return await set_log_channel(m, state, key, val)
     if not val:
         return
-    if key == "manual_qr":
+    if key in ("manual_qr", "manual_qr2"):
+        if key == "manual_qr2" and val == "0":
+            set_s(key, "")
+            await state.clear()
+            return await show(m, "✅ 2nd qr image removed.", back_for(key))
         return await show(m, "❌ please send the QR as a <b>photo</b>.")
+    if key in ("manual_upi2", "manual_name2") and val == "0":
+        set_s(key, "")
+        await state.clear()
+        return await show(m, f"✅ {key} removed.", back_for(key))
     if key in ("referral_bonus", "preview_ttl"):
         try:
             assert float(val) >= 0
@@ -2717,7 +2833,7 @@ async def got_setting(m: Message, state: FSMContext):
             val = "https://t.me/" + val[1:]
         if not re.match(r"^(https?://|tg://)\S+$", val):
             return await show(m, "❌ send a valid link (https://t.me/username) or @username:")
-    if key == "manual_upi" and not re.fullmatch(r"[\w.\-]+@[\w.\-]+", val):
+    if key in ("manual_upi", "manual_upi2") and not re.fullmatch(r"[\w.\-]+@[\w.\-]+", val):
         return await show(m, "❌ send a valid UPI id like <code>name@bank</code>:")
     set_s(key, val)
     await state.clear()
@@ -2878,7 +2994,10 @@ async def main():
     asyncio.create_task(janitor())
     asyncio.create_task(auto_backup())
     try:
-        await bot.set_my_commands([BotCommand(command="start", description="🚀 Start / open main menu")])
+        await bot.set_my_commands([
+            BotCommand(command="start", description="🚀 Start / open main menu"),
+            BotCommand(command="product", description="📦 Products"),
+            BotCommand(command="refer", description="🎁 Refer & Earn")])
     except Exception as e:
         log.warning("set_my_commands fail: %s", e)
     await bot.delete_webhook(drop_pending_updates=True)
