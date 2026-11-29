@@ -12,10 +12,12 @@ keep_alive()
 import asyncio
 import base64
 import html
+import json
 import logging
 import math
 import re
 import sqlite3
+import tempfile
 import time
 import uuid
 import os
@@ -31,7 +33,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, ChatAdministratorRights, ChatJoinRequest, InlineKeyboardButton,
+    BufferedInputFile, CallbackQuery, FSInputFile, ChatAdministratorRights, ChatJoinRequest, InlineKeyboardButton,
     InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestChat, LabeledPrice, Message, PreCheckoutQuery, ReplyKeyboardMarkup,
 )
 
@@ -39,6 +41,7 @@ from aiogram.types import (
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_IDS = [6506909666,7406941871]          # owner(s): sab permission + admins add/edit/remove sirf inhe
 DB_PATH = "bot.db"
+AUTO_BACKUP_HOURS = 6            # owners ko har itne ghante me backup file milegi (0 = band)
 ORDER_EXPIRY_MIN = 10            # UPI order expiry (minutes)
 POLL_EVERY = 5                   # payment status check interval (seconds)
 INVITE_TTL = 86400               # private-group invite link validity (seconds)
@@ -108,7 +111,8 @@ def init_db():
     ex("""CREATE TABLE IF NOT EXISTS products(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, price REAL,
           stars INTEGER DEFAULT 0, description TEXT DEFAULT '', active INTEGER DEFAULT 1,
           mrp REAL DEFAULT 0, group_id INTEGER DEFAULT 0)""")
-    for col, ddl in (("mrp", "REAL DEFAULT 0"), ("group_id", "INTEGER DEFAULT 0")):   # upgrade old db
+    for col, ddl in (("mrp", "REAL DEFAULT 0"), ("group_id", "INTEGER DEFAULT 0"),
+                     ("group_desc", "TEXT DEFAULT ''"), ("group_btns", "TEXT DEFAULT ''")):   # upgrade old db
         try:
             ex(f"ALTER TABLE products ADD COLUMN {col} {ddl}")
         except sqlite3.OperationalError:
@@ -128,6 +132,8 @@ def init_db():
     ex("CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY, name TEXT, perms TEXT, added INTEGER)")
     ex("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     ex("CREATE TABLE IF NOT EXISTS del_queue(chat_id INTEGER, message_id INTEGER, at REAL)")
+    ex("""CREATE TABLE IF NOT EXISTS invites(link TEXT PRIMARY KEY, user_id INTEGER, product_id INTEGER,
+          chat_id INTEGER, used INTEGER DEFAULT 0, ts INTEGER)""")
 
 
 def get_s(k):
@@ -188,8 +194,11 @@ def perm_for(data: str):
         return "users"
     if p in ("x_coupons", "x_cnew", "x_cdel"):
         return "coupons"
-    if p in ("x_pnew", "x_prods", "x_pv", "x_ptog", "x_pclr", "x_pm", "x_pe", "x_skip", "x_done"):
+    if p in ("x_pnew", "x_prods", "x_pv", "x_ptog", "x_pclr", "x_pm", "x_pe", "x_skip", "x_done") \
+            or p.startswith("x_pg"):
         return "products"
+    if p.startswith("x_bk"):
+        return "owner"
     if p in ("x_mpend", "x_ma", "x_mv"):
         return "payments"
     if p in ("x_pay", "x_settings", "x_set", "x_tog"):
@@ -579,22 +588,59 @@ def product_text(p) -> str:
     return t
 
 
+_warned = {}
+
+
+def group_buttons(p) -> list:
+    """Extra url buttons the admin added for this product's group message."""
+    try:
+        return [[B(lbl, url=url, style="primary")] for lbl, url in json.loads(p["group_btns"] or "[]")]
+    except Exception:
+        return []
+
+
+def group_msg_text(p) -> str:
+    desc = (p["group_desc"] or "").strip()
+    body = esc(desc) if desc else ("this invite works <b>only for you</b> and only once. "
+                                   "tap the button and send the join request — you will be approved instantly.")
+    return "🔐 <b>private group access</b>\n\n" + body
+
+
 async def send_group_invite(chat_id, p):
-    """Join-request link: only the buyer gets approved (see on_join_request)."""
+    """One link per buyer: only this user id can join, and the link dies after the first join."""
+    gid = p["group_id"]
+    try:
+        mem = await bot.get_chat_member(gid, chat_id)
+        if mem.status in ("member", "administrator", "creator"):
+            return await say(chat_id, "✅ you are already inside the private group.",
+                             kb(*group_buttons(p)) if group_buttons(p) else None)
+    except Exception:
+        pass                                           # can't check -> just try to make the link
+    for r in q("SELECT link, chat_id FROM invites WHERE user_id=? AND product_id=? AND used=0", (chat_id, p["id"])):
+        try:
+            await bot.revoke_chat_invite_link(r["chat_id"], r["link"])
+        except Exception:
+            pass
+        ex("UPDATE invites SET used=2 WHERE link=?", (r["link"],))
     try:
         link = await bot.create_chat_invite_link(
-            p["group_id"], name=f"buyer {chat_id}"[:32], creates_join_request=True,
+            gid, name=f"buyer {chat_id}"[:32], creates_join_request=True,
             expire_date=int(time.time()) + INVITE_TTL)
-        await say(chat_id, "🔐 <b>private group access</b>\n\nthis invite works <b>only for you</b>. "
-                           "tap the button and send the join request — you will be approved instantly.",
-                  kb([B("🔐 join private group", url=link.invite_link, style="success")]), protect=True)
+        ex("INSERT OR REPLACE INTO invites(link,user_id,product_id,chat_id,used,ts) VALUES(?,?,?,?,0,?)",
+           (link.invite_link, chat_id, p["id"], gid, int(time.time())))
+        rows = [[B("🔐 join private group", url=link.invite_link, style="success")]] + group_buttons(p)
+        await say(chat_id, group_msg_text(p), kb(*rows), protect=True)
     except Exception as e:
         log.warning("invite fail: %s", e)
-        await say(chat_id, "⚠️ could not create your group invite right now. please contact support.",
+        await say(chat_id, "⚠️ this group/channel is being updated right now. "
+                           "please try <b>get again</b> from my purchases after some time.",
                   kb([B("🆘 support", url=get_s("support_link"), style="danger")]) if get_s("support_link") else None)
-        for oid in OWNER_IDS:
-            await say(oid, f"⚠️ group invite failed for product #{p['id']} (user {chat_id}). "
-                           f"make the bot admin in the group with 'invite users' right.\n<code>{esc(e)}</code>")
+        if time.time() - _warned.get(p["id"], 0) > 3600:      # owners ko ghante me ek hi baar bolo
+            _warned[p["id"]] = time.time()
+            for oid in OWNER_IDS:
+                await say(oid, f"⚠️ group invite failed for product #{p['id']} (user {chat_id}). "
+                               f"group deleted / bot not admin? set a new private group in manage products.\n"
+                               f"<code>{esc(e)[:200]}</code>")
 
 
 async def deliver(chat_id, pid):
@@ -1120,19 +1166,32 @@ async def c_mx(c: CallbackQuery, state: FSMContext):
     await c.answer(sc("cancelled"))
 
 
-# ----- private group: only the buyer can join -----
+# ----- private group: only the buyer can join, link dies after first join -----
 @user.chat_join_request()
 async def on_join_request(req: ChatJoinRequest):
     plist = q("SELECT id FROM products WHERE group_id=?", (req.chat.id,))
     if not plist:
         return                                   # not one of our product groups
     uid = req.from_user.id
-    ok = is_admin(uid) or any(
-        q("SELECT 1 FROM purchases WHERE user_id=? AND product_id=?", (uid, p["id"]), one=True) for p in plist)
+    used_link = req.invite_link.invite_link if req.invite_link else ""
+    inv = q("SELECT * FROM invites WHERE link=?", (used_link,), one=True) if used_link else None
     try:
+        if inv:                                  # our one-time link: only the user it was made for
+            if inv["user_id"] == uid and inv["used"] == 0 and inv["chat_id"] == req.chat.id:
+                await req.approve()
+                ex("UPDATE invites SET used=1 WHERE link=?", (used_link,))
+                try:
+                    await bot.revoke_chat_invite_link(req.chat.id, used_link)
+                except Exception:
+                    pass
+                await say(uid, "✅ you are in! welcome to the private group.")
+            else:
+                await req.decline()
+            return
+        ok = is_admin(uid) or any(
+            q("SELECT 1 FROM purchases WHERE user_id=? AND product_id=?", (uid, p["id"]), one=True) for p in plist)
         if ok:
             await req.approve()
-            await say(uid, "✅ you are in! welcome to the private group.")
         else:
             await req.decline()
     except Exception as e:
@@ -1173,6 +1232,9 @@ class AS(StatesGroup):
     c_max = State()
     bc = State()
     adm_add = State()
+    restore = State()
+    pg_desc = State()
+    pg_btn = State()
 
 
 def admin_kb(uid):
@@ -1192,6 +1254,7 @@ def admin_kb(uid):
     add("broadcast", "📢 broadcast", "x_bc")
     if is_owner(uid):
         btns.append(B("👮 admins", "x_adm", "danger"))
+        btns.append(B("💾 backup / restore", "x_bk", "success"))
     return InlineKeyboardMarkup(inline_keyboard=[btns[i:i + 2] for i in range(0, len(btns), 2)])
 
 
@@ -1222,6 +1285,133 @@ async def x_menu(c: CallbackQuery, state: FSMContext):
     await state.clear()
     await show(c, "🛠 <b>admin panel</b>", admin_kb(c.from_user.id))
     await c.answer()
+
+
+# ----- backup / restore (owner only) -----
+def _make_backup() -> str:
+    path = os.path.join(tempfile.gettempdir(), time.strftime("backup_%Y%m%d_%H%M%S.db"))
+    src = sqlite3.connect(DB_PATH)
+    dst = sqlite3.connect(path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+    return path
+
+
+async def send_backup(chat_id, note="💾 backup"):
+    path = await asyncio.to_thread(_make_backup)
+    try:
+        await bot.send_document(chat_id, FSInputFile(path), caption=sc(note), parse_mode=None)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def _restore_db(path: str):
+    with open(path, "rb") as f:
+        if f.read(16) != b"SQLite format 3\x00":
+            raise ValueError("ye valid database file nahi hai")
+    chk = sqlite3.connect(path)
+    try:
+        if chk.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("file kharab hai")
+        names = {r[0] for r in chk.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"users", "products"} <= names:
+            raise ValueError("ye is bot ka backup nahi hai")
+        chk.backup(db)          # live connection ke andar hi restore
+    finally:
+        chk.close()
+    init_db()                   # purane backup me naye columns/tables ho to add kar de
+
+
+def BK_KB():
+    return kb([B("💾 backup now", "x_bk_now", "success")],
+              [B("♻️ restore from file", "x_bk_res", "danger")],
+              [B("🔙 admin menu", "x_menu", "danger")])
+
+
+@adm.callback_query(F.data == "x_bk")
+async def x_bk(c: CallbackQuery, state: FSMContext):
+    if not is_owner(c.from_user.id):
+        return await c.answer("sirf owner", show_alert=True)
+    await state.clear()
+    n_u = q("SELECT COUNT(*) n FROM users", one=True)["n"]
+    n_p = q("SELECT COUNT(*) n FROM products", one=True)["n"]
+    await show(c, f"💾 <b>backup / restore</b>\n\n👥 users: {n_u}\n📦 products: {n_p}\n\n"
+                  "redeploy se <b>pehle</b> backup lo, redeploy ke <b>baad</b> restore karo.", BK_KB())
+    await c.answer()
+
+
+@adm.callback_query(F.data == "x_bk_now")
+async def x_bk_now(c: CallbackQuery):
+    if not is_owner(c.from_user.id):
+        return await c.answer("sirf owner", show_alert=True)
+    await c.answer("backup ban raha hai...")
+    await send_backup(c.from_user.id, "💾 manual backup")
+
+
+@adm.callback_query(F.data == "x_bk_res")
+async def x_bk_res(c: CallbackQuery, state: FSMContext):
+    if not is_owner(c.from_user.id):
+        return await c.answer("sirf owner", show_alert=True)
+    await state.set_state(AS.restore)
+    await show(c, "♻️ <b>restore</b>\n\napni backup <b>.db</b> file yahan bhejo.\n"
+                  "⚠️ abhi ka saara data is file se replace ho jayega "
+                  "(pehle abhi ka backup tumhe bhej diya jayega).",
+               kb([B("❌ cancel", "x_bk", "danger")]))
+    await c.answer()
+
+
+@adm.message(AS.restore, F.document)
+async def x_bk_file(m: Message, state: FSMContext):
+    if not is_owner(m.from_user.id):
+        return
+    if (m.document.file_size or 0) > 20 * 1024 * 1024:
+        return await m.answer(sc("❌ file 20MB se badi hai."))
+    path = os.path.join(tempfile.gettempdir(), "restore_in.db")
+    try:
+        await send_backup(m.from_user.id, "restore se pehle ka backup (safety)")
+        await bot.download(m.document, destination=path)
+        await asyncio.to_thread(_restore_db, path)
+        await state.clear()
+        await m.answer(sc("✅ restore ho gaya. users, products, settings sab wapas aa gaya."),
+                       reply_markup=admin_kb(m.from_user.id))
+    except Exception as e:
+        log.warning("restore fail: %s", e)
+        await m.answer(sc(f"❌ restore fail: {e}"))
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+@adm.message(AS.restore)
+async def x_bk_wrong(m: Message):
+    await m.answer(sc("⚠️ sirf .db file bhejo, ya cancel dabao."))
+
+
+async def auto_backup():
+    if AUTO_BACKUP_HOURS <= 0:
+        return
+    while True:
+        await asyncio.sleep(AUTO_BACKUP_HOURS * 3600)
+        try:
+            empty = (q("SELECT COUNT(*) n FROM users", one=True)["n"] == 0
+                     and q("SELECT COUNT(*) n FROM products", one=True)["n"] == 0)
+            if empty:       # redeploy ke baad khali db ka backup mat bhejo
+                continue
+            for oid in OWNER_IDS:
+                try:
+                    await send_backup(oid, "🕒 auto backup")
+                except Exception as e:
+                    log.warning("auto backup fail %s: %s", oid, e)
+        except Exception as e:
+            log.warning("auto backup error: %s", e)
 
 
 # ----- users -----
@@ -1514,7 +1704,7 @@ async def product_admin(ev, pid):
     await show(ev, text, kb(
         [B("✏️ name", f"x_pe:{pid}:name", "primary"), B("✏️ price", f"x_pe:{pid}:price", "primary")],
         [B("✏️ mrp", f"x_pe:{pid}:mrp", "primary"), B("✏️ stars", f"x_pe:{pid}:stars", "primary")],
-        [B("✏️ description", f"x_pe:{pid}:description", "primary"), B("🔐 private group", f"x_pe:{pid}:group", "primary")],
+        [B("✏️ description", f"x_pe:{pid}:description", "primary"), B("🔐 private group", f"x_pg:{pid}", "primary")],
         [B("➕ previews / links", f"x_pm:{pid}:preview", "success"), B("🧹 clear", f"x_pclr:{pid}:preview", "danger")],
         [B("➕ content", f"x_pm:{pid}:content", "success"), B("🧹 clear", f"x_pclr:{pid}:content", "danger")],
         [B("👁 hide / show", f"x_ptog:{pid}", "primary")],
@@ -1529,6 +1719,128 @@ async def x_pv(c: CallbackQuery, state: FSMContext):
         await say(c.message.chat.id, "👌", main_kb(c.from_user.id))
     await product_admin(c, int(c.data.split(":")[1]))
     await c.answer()
+
+
+# ----- private group menu (link + description + extra buttons) -----
+async def group_admin(ev, pid):
+    p = prod(pid)
+    if not p:
+        return await show(ev, "not found", BACK())
+    if p["group_id"]:
+        try:
+            chat = await bot.get_chat(p["group_id"])
+            who = esc(chat.title or chat.id)
+            pub = f"\n🔗 https://t.me/{chat.username}" if getattr(chat, "username", None) else \
+                "\n🔗 private — every buyer gets his own one-time link"
+        except Exception:
+            who, pub = "⚠️ not reachable (deleted / bot removed) — set a new one", ""
+        grp = f"{who}\n🆔 <code>{p['group_id']}</code>{pub}"
+    else:
+        grp = "not set"
+    try:
+        btns = json.loads(p["group_btns"] or "[]")
+    except Exception:
+        btns = []
+    bt = "\n".join(f"  {i + 1}. {esc(l)} → {esc(u)}" for i, (l, u) in enumerate(btns)) or "  -"
+    text = (f"🔐 <b>private group</b> — {esc(p['name'])}\n\n"
+            f"👥 {grp}\n\n📝 description:\n{esc(p['group_desc']) if p['group_desc'] else '-'}\n\n"
+            f"🔘 extra buttons:\n{bt}")
+    await show(ev, text, kb(
+        [B("🔐 set / change group", f"x_pe:{pid}:group", "success")],
+        [B("📝 description", f"x_pgd:{pid}", "primary"), B("🧹 clear", f"x_pgdc:{pid}", "danger")],
+        [B("➕ add button", f"x_pgb:{pid}", "primary"), B("🧹 clear", f"x_pgbc:{pid}", "danger")],
+        [B("👁 preview", f"x_pgp:{pid}", "primary")],
+        [B("🔙 back", f"x_pv:{pid}", "danger")]))
+
+
+@adm.callback_query(F.data.startswith("x_pg:"))
+async def x_pg(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await group_admin(c, int(c.data.split(":")[1]))
+    await c.answer()
+
+
+@adm.callback_query(F.data.startswith("x_pgd:"))
+async def x_pgd(c: CallbackQuery, state: FSMContext):
+    pid = int(c.data.split(":")[1])
+    await state.set_state(AS.pg_desc)
+    await state.update_data(pid=pid)
+    await show(c, "📝 send the <b>description</b> buyers will see with the join link "
+                  "(e.g. <i>welcome! join the group and read the rules</i>):",
+               kb([B("❌ cancel", f"x_pg:{pid}", "danger")]))
+    await c.answer()
+
+
+@adm.message(AS.pg_desc, F.text)
+async def got_pg_desc(m: Message, state: FSMContext):
+    pid = (await state.get_data())["pid"]
+    ex("UPDATE products SET group_desc=? WHERE id=?", (m.text.strip()[:600], pid))
+    await state.clear()
+    await group_admin(m, pid)
+
+
+@adm.callback_query(F.data.startswith("x_pgdc:"))
+async def x_pgdc(c: CallbackQuery):
+    pid = int(c.data.split(":")[1])
+    ex("UPDATE products SET group_desc='' WHERE id=?", (pid,))
+    await group_admin(c, pid)
+    await c.answer(sc("cleared"))
+
+
+@adm.callback_query(F.data.startswith("x_pgb:"))
+async def x_pgb(c: CallbackQuery, state: FSMContext):
+    pid = int(c.data.split(":")[1])
+    await state.set_state(AS.pg_btn)
+    await state.update_data(pid=pid)
+    await show(c, "➕ send the button as:\n<code>button text | link</code>\n\nexample:\n"
+                  "<code>📢 Please join update channel | https://t.me/yourchannel</code>\n\n(max 5 buttons)",
+               kb([B("❌ cancel", f"x_pg:{pid}", "danger")]))
+    await c.answer()
+
+
+@adm.message(AS.pg_btn, F.text)
+async def got_pg_btn(m: Message, state: FSMContext):
+    pid = (await state.get_data())["pid"]
+    if "|" not in m.text:
+        return await show(m, "❌ format: <code>button text | link</code> — try again:")
+    label, url = (x.strip() for x in m.text.split("|", 1))
+    if url.startswith(("t.me/", "telegram.me/")):
+        url = "https://" + url
+    if not label or not url.startswith(("http://", "https://", "tg://")):
+        return await show(m, "❌ link must start with https:// or t.me/ — try again:")
+    p = prod(pid)
+    try:
+        btns = json.loads(p["group_btns"] or "[]")
+    except Exception:
+        btns = []
+    if len(btns) >= 5:
+        return await show(m, "❌ max 5 buttons. clear some first.", kb([B("🔙 back", f"x_pg:{pid}", "danger")]))
+    btns.append([label[:60], url])
+    ex("UPDATE products SET group_btns=? WHERE id=?", (json.dumps(btns, ensure_ascii=False), pid))
+    await state.clear()
+    await group_admin(m, pid)
+
+
+@adm.callback_query(F.data.startswith("x_pgbc:"))
+async def x_pgbc(c: CallbackQuery):
+    pid = int(c.data.split(":")[1])
+    ex("UPDATE products SET group_btns='' WHERE id=?", (pid,))
+    await group_admin(c, pid)
+    await c.answer(sc("cleared"))
+
+
+@adm.callback_query(F.data.startswith("x_pgp:"))
+async def x_pgp(c: CallbackQuery):
+    pid = int(c.data.split(":")[1])
+    p = prod(pid)
+    rows = [[B("🔐 join private group", "x_pgn", "success")]] + group_buttons(p)
+    await say(c.message.chat.id, "👁 <b>preview</b> (what the buyer sees):\n\n" + group_msg_text(p), kb(*rows))
+    await c.answer()
+
+
+@adm.callback_query(F.data == "x_pgn")
+async def x_pgn(c: CallbackQuery):
+    await c.answer(sc("preview only"), show_alert=True)
 
 
 @adm.callback_query(F.data.startswith("x_ptog:"))
@@ -1616,7 +1928,7 @@ async def save_group(m: Message, state: FSMContext, pid: int, gid: int):
     ex("UPDATE products SET group_id=? WHERE id=?", (gid, pid))
     await state.clear()
     await m.answer(sc("✅ private group updated." + warn), reply_markup=main_kb(m.from_user.id))
-    await product_admin(m, pid)
+    await group_admin(m, pid)
 
 
 @adm.message(AS.field, F.chat_shared)
@@ -1634,7 +1946,7 @@ async def got_field(m: Message, state: FSMContext):
         if m.text and m.text.strip() == CANCEL_TXT:
             await state.clear()
             await m.answer(sc("👌"), reply_markup=main_kb(m.from_user.id))
-            return await product_admin(m, pid)
+            return await group_admin(m, pid)
         fo = m.forward_origin
         gid = None
         if fo is not None and getattr(fo, "type", "") == "channel":
@@ -2006,6 +2318,7 @@ async def main():
     for p in q("SELECT order_id FROM payments WHERE status='pending'"):   # resume pending payments
         start_watch(p["order_id"])
     asyncio.create_task(janitor())
+    asyncio.create_task(auto_backup())
     await bot.delete_webhook(drop_pending_updates=True)
     log.info("bot started")
     await dp.start_polling(bot)
