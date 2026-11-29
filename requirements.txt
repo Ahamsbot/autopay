@@ -2,3 +2,4 @@ aiogram
 aiohttp
 qrcode
 pillow
+flask
