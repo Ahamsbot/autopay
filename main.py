@@ -54,6 +54,11 @@ DEFAULTS = {
     "manual_upi": "",                              # manual mode: apni UPI ID
     "manual_name": "",                             # manual mode: payee name
     "manual_qr": "",                               # manual mode: uploaded QR image (file_id)
+    "manual_desc": "",                             # manual mode: custom description shown under the QR
+    "auto_utr": "1",                               # screenshot -> auto detect UTR (1 = on)
+    "ocr_key": "",                                 # ocr.space API key (free: https://ocr.space/ocrapi/freekey)
+    "utr_help": "1",                               # "What is UTR / Transaction ID?" button (1 = on)
+    "utr_help_text": "",                           # custom help text / link (empty = default text)
     "support_link": "",
     "proof_link": "",                              # "Proof Dekho" button ka link (channel / post)
     "qr_support": "1",                             # support button under payment page (1 = on)
@@ -244,12 +249,32 @@ def main_kb(uid=0):
     return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True, is_persistent=True)
 
 
-def support_row():
+def support_row(style="danger"):
     """Support button for payment pages (admin can switch it on/off)."""
     link = get_s("support_link")
     if link and get_s("qr_support") == "1":
-        return [B("🆘 support", url=link, style="danger")]
+        return [B("🆘 support", url=link, style=style)]
     return None
+
+
+UTR_HELP_DEFAULT = (
+    "ℹ️ <b>what is utr / transaction id?</b>\n\n"
+    "utr (unique transaction reference) is a <b>12-digit number</b> that every upi payment gets.\n\n"
+    "<b>where to find it:</b>\n"
+    "open your payment app (phonepe, google pay, paytm, fampay, bhim, etc.) → "
+    "payment history → open this payment → look for <b>utr</b> / <b>upi ref no</b> / "
+    "<b>transaction id</b> / <b>reference no</b>.\n\n"
+    "send that 12-digit number here (numbers only).")
+
+
+def utr_help_btn():
+    """'What is UTR?' button. Admin can switch it off, or set a link instead of text."""
+    if get_s("utr_help") != "1":
+        return None
+    custom = get_s("utr_help_text").strip()
+    if re.match(r"^https?://\S+$", custom):
+        return B("❓ what is utr no / transaction id ?", url=custom, style="primary")
+    return B("❓ what is utr no / transaction id ?", "uh", "primary")
 
 
 def prot() -> bool:
@@ -699,26 +724,25 @@ async def start_manual(uid, chat_id, amount, kind, pid, cid, state: FSMContext):
         return await say(chat_id, "❌ manual payment is not set up yet. please contact support.",
                          kb(support_row()) if support_row() else None)
     await state.clear()
-    await state.set_state(US.utr)
+    await state.set_state(US.shot)
     await state.update_data(kind=kind, pid=pid, cid=cid, amount=float(amount))
+    desc = get_s("manual_desc").strip()
     caption = (f"🧾 <b>manual payment</b>\n\n💰 pay exactly: <b>{inr(amount)}</b>\n"
                + (f"🏦 upi id: <code>{esc(upi)}</code>\n" if upi else "")
+               + (f"\n📝 {esc(desc)}\n" if desc else "")
                + "\n1️⃣ scan the qr and pay with any app\n"
-                 "2️⃣ send the <b>12-digit utr / transaction id</b> here\n"
-                 "3️⃣ then send the payment <b>screenshot</b>\n\n"
+                 "2️⃣ send the payment <b>screenshot</b> here 📸\n"
+                 "3️⃣ utr / transaction id is detected automatically ✅\n\n"
                  "your order activates after admin approval ✅")
-    rows = []
-    sr = support_row()
-    if sr:
-        rows.append(sr)
-    rows.append([B("❌ cancel", "mx", "danger")])
-    markup = kb(*rows)
+    cancel_btn = B("❌ cancel", "mx", "danger")
+    sr = support_row("success")
+    markup = kb([cancel_btn] + (sr or []))
     photo = None
     if upi:
         link = f"upi://pay?pa={quote(upi, safe='')}&pn={quote(name, safe='')}&am={float(amount):.2f}&cu=INR"
         try:
             photo = BufferedInputFile(
-                await asyncio.to_thread(make_qr_card, link, float(amount), "Send UTR + screenshot after paying"),
+                await asyncio.to_thread(make_qr_card, link, float(amount), "Send screenshot after paying"),
                 "pay.png")
         except Exception as e:
             log.warning("manual styled qr failed: %s", e)
@@ -920,7 +944,7 @@ async def buy_view(ev, pid, cid=0):
     if price <= 0:
         rows.append([B("🎁 claim free", f"pw:{pid}:{cid}", "success")])
     else:
-        rows.append([B("📲 pay via upi", f"pu:{pid}:{cid}", "success")])
+        rows.append([B(f"📲 pay upi qr {inr(price)}", f"pu:{pid}:{cid}", "success")])
         if stars:
             rows.append([B(f"⭐ pay with stars ({stars})", f"ps:{pid}:{cid}", "primary")])
         rows.append([B(f"👛 pay from wallet ({inr(bal)})", f"pw:{pid}:{cid}", "primary")])
@@ -1126,41 +1150,225 @@ async def got_custom(m: Message, state: FSMContext):
                     f"wallet topup | user {m.from_user.id}", state)
 
 
-@user.message(US.utr)
-async def got_utr(m: Message, state: FSMContext):
-    txt = (m.text or "").strip()
-    if not re.fullmatch(r"\d{12}", txt):
-        return await show(m, "❌ send a valid <b>12-digit</b> utr / transaction id (numbers only):")
-    if q("SELECT 1 FROM manual_payments WHERE utr=? AND status IN ('pending','approved')", (txt,), one=True):
-        return await show(m, "❌ this utr was already submitted. send the correct utr:")
-    await state.update_data(utr=txt)
-    await state.set_state(US.shot)
-    await show(m, "✅ utr saved.\n\nnow send the payment <b>screenshot</b> 📸", kb([B("❌ cancel", "mx", "danger")]))
+# ----- UTR auto detection (screenshot -> ocr -> 12 digit utr) -----
+_UTR_NUM = re.compile(r"(?<![\d+])(?:\d{4}[ \-]?\d{4}[ \-]?\d{4}|\d{12})(?!\d)")
+_KEY_STRONG = re.compile(r"utr|rrn|upi\s*ref|ref(?:erence)?\.?\s*(?:no|num|id)?|bank\s*ref", re.I)
+_KEY_WEAK = re.compile(r"transaction|txn|upi\s*(?:id|trans)|payment\s*id|order\s*id", re.I)
 
 
-@user.message(US.shot, F.photo)
-async def got_shot(m: Message, state: FSMContext):
-    d = await state.get_data()
-    if q("SELECT 1 FROM manual_payments WHERE utr=? AND status IN ('pending','approved')", (d["utr"],), one=True):
-        await state.clear()
-        return await show(m, "❌ this utr was already submitted.")
+def extract_utr(text):
+    """Return a 12-digit utr found in ocr text, or None. Works for gpay/phonepe/paytm/fampay/bhim/etc."""
+    if not text:
+        return None
+    lines = text.replace("\r", "\n").split("\n")
+    found = []                                   # (score, index, utr)
+    for i, line in enumerate(lines):
+        for mm in _UTR_NUM.finditer(line):
+            num = re.sub(r"\D", "", mm.group(0))
+            if len(num) != 12:
+                continue
+            score = 0
+            ctx = [line[:mm.start()], lines[i - 1] if i else ""]      # same line (before number) + previous line
+            for n, c in enumerate(ctx):
+                w = 2 - n                        # same line counts more than previous line
+                if _KEY_STRONG.search(c):
+                    score = max(score, 3 + w)
+                elif _KEY_WEAK.search(c):
+                    score = max(score, 1 + w)
+            if score == 0 and re.fullmatch(r"91[6-9]\d{9}", num):   # looks like +91 phone number
+                continue
+            found.append((score, i, num))
+    if not found:
+        return None
+    uniq = {n for _, _, n in found}
+    best = max(found, key=lambda t: (t[0], -t[1]))
+    if best[0] == 0 and len(uniq) > 1:           # many random 12-digit numbers, no label -> don't guess
+        return None
+    return best[2]
+
+
+async def _ocr_space(data: bytes, engine: str) -> str:
+    form = aiohttp.FormData()
+    form.add_field("apikey", get_s("ocr_key") or "helloworld")
+    form.add_field("language", "eng")
+    form.add_field("OCREngine", engine)
+    form.add_field("scale", "true")
+    form.add_field("file", data, filename="shot.jpg", content_type="image/jpeg")
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as sess:
+        async with sess.post("https://api.ocr.space/parse/image", data=form) as r:
+            j = await r.json(content_type=None)
+    if j.get("IsErroredOnProcessing"):
+        raise RuntimeError(str(j.get("ErrorMessage"))[:150])
+    return "\n".join(p.get("ParsedText", "") for p in j.get("ParsedResults") or [])
+
+
+def _local_ocr(data: bytes) -> str:
+    import io
+    import pytesseract                           # optional (needs tesseract installed on host)
+    from PIL import Image
+    return pytesseract.image_to_string(Image.open(io.BytesIO(data)))
+
+
+def _shrink(data: bytes) -> bytes:
+    if len(data) < 900_000:
+        return data
+    import io
+    from PIL import Image
+    im = Image.open(io.BytesIO(data)).convert("RGB")
+    out = io.BytesIO()
+    im.save(out, "JPEG", quality=70)
+    return out.getvalue()
+
+
+async def detect_utr(file_id: str):
+    """Download screenshot, run ocr, return utr or None."""
+    try:
+        buf = await bot.download(file_id)
+        data = _shrink(buf.read())
+    except Exception as e:
+        log.warning("shot download fail: %s", e)
+        return None
+    for engine in ("2", "1"):
+        try:
+            utr = extract_utr(await _ocr_space(data, engine))
+            if utr:
+                return utr
+        except Exception as e:
+            log.warning("ocr.space (engine %s) fail: %s", engine, e)
+    try:
+        return extract_utr(await asyncio.to_thread(_local_ocr, data))
+    except Exception:
+        return None
+
+
+def utr_taken(utr) -> bool:
+    return q("SELECT 1 FROM manual_payments WHERE utr=? AND status IN ('pending','approved')", (utr,), one=True) is not None
+
+
+async def submit_manual(m: Message, state: FSMContext, d: dict, utr: str):
+    """Save the manual payment and send it to admins for approval (same as before)."""
     mid = ex("""INSERT INTO manual_payments(user_id,kind,product_id,coupon_id,amount,utr,photo,status,chat_id,ts)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
-             (m.from_user.id, d["kind"], d["pid"], d["cid"], d["amount"], d["utr"],
-              m.photo[-1].file_id, "pending", m.chat.id, int(time.time()))).lastrowid
+             (m.from_user.id, d["kind"], d["pid"], d["cid"], d["amount"], utr,
+              d["photo"], "pending", m.chat.id, int(time.time()))).lastrowid
     await state.clear()
     sr = support_row()
-    await show(m, f"✅ <b>submitted!</b>\n\nyour payment #{mid} is waiting for admin approval. "
-                  "you will get a message as soon as it is approved.", kb(sr) if sr else None)
+    await say(m.chat.id, f"✅ <b>submitted!</b>\n\n🔢 utr: <code>{esc(utr)}</code>\n"
+                         f"your payment #{mid} is waiting for admin approval. "
+                         "you will get a message as soon as it is approved.", kb(sr) if sr else None)
     mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
     for a in all_admin_ids():
         if has(a, "payments"):
             await send_mp_card(a, mp)
 
 
+def utr_fail_markup():
+    rows = []
+    hb = utr_help_btn()
+    if hb:
+        rows.append([hb])
+    sr = support_row()
+    if sr:
+        rows.append(sr)
+    rows.append([B("❌ cancel", "mx", "danger")])
+    return kb(*rows)
+
+
+async def process_shot(m: Message, state: FSMContext):
+    d = await state.get_data()
+    photo = m.photo[-1].file_id
+    await state.update_data(photo=photo)
+    d["photo"] = photo
+    typed = d.get("utr")                         # user typed utr before the screenshot
+    if typed:
+        if utr_taken(typed):
+            await state.update_data(utr=None)
+            return await show(m, "❌ this utr was already submitted. send the correct utr:", utr_fail_markup())
+        return await submit_manual(m, state, d, typed)
+    if get_s("auto_utr") != "1":
+        await state.set_state(US.utr)
+        return await say(m.chat.id, "📸 screenshot received.\n\nnow send the <b>12-digit utr / transaction id</b> (numbers only):",
+                         utr_fail_markup())
+    wait = await say(m.chat.id, "🔍 verifying utr / transaction id from your screenshot...")
+    utr = await detect_utr(photo)
+
+    async def reply(text, markup=None):
+        try:
+            if wait:
+                return await wait.edit_text(sc(text), reply_markup=markup)
+        except Exception:
+            pass
+        await say(m.chat.id, text, markup)
+
+    if not utr:
+        await state.set_state(US.utr)
+        return await reply("❌ <b>could not verify utr / transaction id</b> from this screenshot.\n\n"
+                           "please send the <b>12-digit utr number</b> here (numbers only). "
+                           "you can also send a clearer screenshot.", utr_fail_markup())
+    if utr_taken(utr):
+        await state.set_state(US.utr)
+        return await reply(f"❌ utr <code>{esc(utr)}</code> was already submitted.\n\n"
+                           "if this is a mistake, send the correct 12-digit utr or contact support.", utr_fail_markup())
+    try:
+        if wait:
+            await wait.edit_text(sc(f"✅ utr verified: <code>{esc(utr)}</code>"))
+    except Exception:
+        pass
+    await submit_manual(m, state, d, utr)
+
+
+@user.message(US.shot, F.photo)
+async def got_shot(m: Message, state: FSMContext):
+    await process_shot(m, state)
+
+
+@user.message(US.utr, F.photo)
+async def got_shot_again(m: Message, state: FSMContext):
+    await process_shot(m, state)                 # user sent a clearer screenshot
+
+
+@user.message(US.utr)
+async def got_utr(m: Message, state: FSMContext):
+    txt = re.sub(r"[\s\-]", "", (m.text or ""))
+    if not re.fullmatch(r"\d{12}", txt):
+        return await show(m, "❌ send a valid <b>12-digit</b> utr / transaction id (numbers only):", utr_fail_markup())
+    if utr_taken(txt):
+        return await show(m, "❌ this utr was already submitted. send the correct utr:", utr_fail_markup())
+    d = await state.get_data()
+    if not d.get("photo"):
+        return await show(m, "📸 please send the payment screenshot first.", kb([B("❌ cancel", "mx", "danger")]))
+    await submit_manual(m, state, d, txt)
+
+
 @user.message(US.shot)
-async def need_shot(m: Message):
-    await show(m, "📸 please send the screenshot as a <b>photo</b>:", kb([B("❌ cancel", "mx", "danger")]))
+async def need_shot(m: Message, state: FSMContext):
+    txt = re.sub(r"[\s\-]", "", (m.text or ""))
+    if re.fullmatch(r"\d{12}", txt):             # utr typed first -> still need the screenshot
+        await state.update_data(utr=txt)
+        return await show(m, "✅ utr saved.\n\nnow send the payment <b>screenshot</b> 📸",
+                          kb([B("❌ cancel", "mx", "danger")]))
+    sr = support_row()
+    await show(m, "📸 please send the payment <b>screenshot</b> as a photo:",
+               kb([B("❌ cancel", "mx", "danger")] + (sr or [])))
+
+
+@user.callback_query(F.data == "uh")
+async def c_utr_help(c: CallbackQuery):
+    text = get_s("utr_help_text").strip() or UTR_HELP_DEFAULT
+    if text is not UTR_HELP_DEFAULT:
+        text = "ℹ️ " + esc(text)
+    sr = support_row()
+    await c.message.answer(sc(text), reply_markup=kb([B("✅ got it", "uhx", "success")] + (sr or [])))
+    await c.answer()
+
+
+@user.callback_query(F.data == "uhx")
+async def c_utr_help_close(c: CallbackQuery):
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await c.answer()
 
 
 @user.callback_query(F.data == "mx")
@@ -2051,7 +2259,13 @@ async def pay_view(ev):
             "<b>manual</b>\n"
             f"upi id: <code>{esc(get_s('manual_upi') or 'not set')}</code>\n"
             f"payee name: <code>{esc(get_s('manual_name') or 'not set')}</code>\n"
-            f"qr image: {'✅ uploaded' if get_s('manual_qr') else '❌ not set'}")
+            f"qr image: {'✅ uploaded' if get_s('manual_qr') else '❌ not set'}\n"
+            f"qr description: <code>{esc((get_s('manual_desc') or 'not set')[:80])}</code>\n\n"
+            "<b>utr auto-detect</b>\n"
+            f"auto detect from screenshot: {tick(get_s('auto_utr'))}\n"
+            f"ocr api key: <code>{esc(mask(get_s('ocr_key')) if get_s('ocr_key') else 'not set (demo key)')}</code>\n"
+            f"\"what is utr\" button: {tick(get_s('utr_help'))}\n"
+            f"utr help text: <code>{esc((get_s('utr_help_text') or 'default')[:80])}</code>")
     other = "manual" if mode == "auto" else "auto"
     await show(ev, text, kb(
         [B(f"🔀 switch to {other} mode", "x_tog:pay_mode", "success")],
@@ -2059,6 +2273,11 @@ async def pay_view(ev):
         [B("🔎 status endpoint", "x_set:status_path", "primary")],
         [B("🏦 upi id", "x_set:manual_upi", "primary"), B("👤 payee name", "x_set:manual_name", "primary")],
         [B("🖼 manual qr image", "x_set:manual_qr", "primary")],
+        [B("📝 qr description", "x_set:manual_desc", "primary")],
+        [B(f"🤖 auto utr detect: {tick(get_s('auto_utr'))}", "x_tog:auto_utr", "success"),
+         B("🔑 ocr key", "x_set:ocr_key", "primary")],
+        [B(f"❓ utr help button: {tick(get_s('utr_help'))}", "x_tog:utr_help", "success"),
+         B("✏️ utr help text", "x_set:utr_help_text", "primary")],
         [B("🔙 admin menu", "x_menu", "danger")]))
 
 
@@ -2096,7 +2315,8 @@ async def x_settings(c: CallbackQuery):
     await c.answer()
 
 
-TOGGLES = {"pay_mode": ("auto", "manual"), "qr_support": ("1", "0"), "protect": ("1", "0")}
+TOGGLES = {"pay_mode": ("auto", "manual"), "qr_support": ("1", "0"), "protect": ("1", "0"),
+           "auto_utr": ("1", "0"), "utr_help": ("1", "0")}
 
 
 @adm.callback_query(F.data.startswith("x_tog:"))
@@ -2106,7 +2326,7 @@ async def x_tog(c: CallbackQuery):
         return await c.answer()
     a, b = TOGGLES[key]
     set_s(key, b if get_s(key) == a else a)
-    await (pay_view(c) if key == "pay_mode" else settings_view(c))
+    await (pay_view(c) if key in ("pay_mode", "auto_utr", "utr_help") else settings_view(c))
     await c.answer()
 
 
@@ -2117,8 +2337,12 @@ SET_HINT = {
     "referral_bonus": "amount in ₹", "preview_ttl": "seconds (600 = 10 min)",
     "manual_upi": "e.g. name@bank", "manual_name": "name shown in the upi app",
     "manual_qr": "send your payment QR as a PHOTO (used if no upi id is set)",
+    "manual_desc": "text shown under the QR (max 400 chars). send 0 to remove",
+    "ocr_key": "ocr.space API key (free at ocr.space/ocrapi/freekey). send 0 to remove",
+    "utr_help_text": "text shown when user taps 'What is UTR?' - or send a https:// link to open it instead. send 0 for default",
 }
-PAY_KEYS = {"base_url", "api_key", "status_path", "manual_upi", "manual_name", "manual_qr"}
+PAY_KEYS = {"base_url", "api_key", "status_path", "manual_upi", "manual_name", "manual_qr",
+            "manual_desc", "ocr_key", "utr_help_text", "auto_utr", "utr_help"}
 
 
 @adm.callback_query(F.data.startswith("x_set:"))
@@ -2164,6 +2388,14 @@ async def got_setting(m: Message, state: FSMContext):
         val = val.rstrip("/")
     if key == "status_path" and "{order_id}" not in val:
         return await show(m, "❌ endpoint must contain <code>{order_id}</code>")
+    if key in ("manual_desc", "ocr_key", "utr_help_text") and val == "0":
+        set_s(key, "")
+        await state.clear()
+        return await show(m, f"✅ {key} cleared.", back_for(key))
+    if key == "manual_desc" and len(val) > 400:
+        return await show(m, "❌ too long. max 400 characters:")
+    if key == "utr_help_text" and len(val) > 3000:
+        return await show(m, "❌ too long. max 3000 characters:")
     if key == "proof_link" and val == "0":
         set_s(key, "")
         await state.clear()
@@ -2179,7 +2411,7 @@ async def got_setting(m: Message, state: FSMContext):
         return await show(m, "❌ send a valid UPI id like <code>name@bank</code>:")
     set_s(key, val)
     await state.clear()
-    if key == "api_key":                       # don't leave the key sitting in chat
+    if key in ("api_key", "ocr_key"):          # don't leave the key sitting in chat
         try:
             await m.delete()
         except Exception:
