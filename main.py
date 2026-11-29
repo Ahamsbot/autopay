@@ -55,6 +55,7 @@ DEFAULTS = {
     "manual_name": "",                             # manual mode: payee name
     "manual_qr": "",                               # manual mode: uploaded QR image (file_id)
     "support_link": "",
+    "proof_link": "",                              # "Proof Dekho" button ka link (channel / post)
     "qr_support": "1",                             # support button under payment page (1 = on)
     "protect": "1",                                # no save / no forward for delivered content (1 = on)
     "referral_bonus": "10",
@@ -866,12 +867,18 @@ async def c_prod(c: CallbackQuery):
     p = prod(int(c.data.split(":")[1]))
     if not p or not p["active"]:
         return await c.answer(sc("not available"), show_alert=True)
-    rows = []
+    # layout:  [ preview (left, blue) | buy now (right, green) ]
+    #          [ proof dekho (red) ]
+    #          [ back (neutral) ]            -> har button ka alag rang
+    row = []
     if q("SELECT 1 FROM media WHERE product_id=? AND role='preview' AND kind IN ('photo','video')",
          (p["id"],), one=True):
-        rows.append([B("🖼 preview", f"pv:{p['id']}", "primary")])
-    rows.append([B("🛒 buy now", f"buy:{p['id']}:0", "success")])
-    rows.append([B("🔙 back", "products", "danger")])
+        row.append(B("🖼 preview", f"pv:{p['id']}", "primary"))
+    row.append(B("🛒 buy now", f"buy:{p['id']}:0", "success"))
+    rows = [row]
+    if get_s("proof_link"):
+        rows.append([B("🧾 proof dekho", url=get_s("proof_link"), style="danger")])
+    rows.append([B("🔙 back", "products")])
     await show(c, product_text(p), kb(*rows))
     await c.answer()
 
@@ -2062,12 +2069,14 @@ def tick(v):
 async def settings_view(ev):
     text = ("⚙️ <b>settings</b>\n\n"
             f"support link: <code>{esc(get_s('support_link') or 'not set')}</code>\n"
+            f"proof link: <code>{esc(get_s('proof_link') or 'not set')}</code>\n"
             f"referral bonus: <code>{get_s('referral_bonus')}</code> ₹\n"
             f"preview auto-delete: <code>{get_s('preview_ttl')}</code> sec\n"
             f"support button under payment page: {tick(get_s('qr_support'))}\n"
             f"no save / no forward on content: {tick(get_s('protect'))}")
     await show(ev, text, kb(
         [B("🆘 support link", "x_set:support_link", "primary")],
+        [B("🧾 proof link", "x_set:proof_link", "primary")],
         [B("🎁 referral bonus", "x_set:referral_bonus", "primary")],
         [B("🖼 preview delete time", "x_set:preview_ttl", "primary")],
         [B(f"🆘 support under qr: {tick(get_s('qr_support'))}", "x_tog:qr_support", "success")],
@@ -2104,6 +2113,7 @@ async def x_tog(c: CallbackQuery):
 SET_HINT = {
     "base_url": "e.g. https://minorupi.onrender.com", "api_key": "paste your API key",
     "status_path": "e.g. /api/v1/orders/{order_id}", "support_link": "e.g. https://t.me/username",
+    "proof_link": "proof channel / post link, e.g. https://t.me/yourproofs  (send 0 to remove)",
     "referral_bonus": "amount in ₹", "preview_ttl": "seconds (600 = 10 min)",
     "manual_upi": "e.g. name@bank", "manual_name": "name shown in the upi app",
     "manual_qr": "send your payment QR as a PHOTO (used if no upi id is set)",
@@ -2154,7 +2164,13 @@ async def got_setting(m: Message, state: FSMContext):
         val = val.rstrip("/")
     if key == "status_path" and "{order_id}" not in val:
         return await show(m, "❌ endpoint must contain <code>{order_id}</code>")
-    if key == "support_link":
+    if key == "proof_link" and val == "0":
+        set_s(key, "")
+        await state.clear()
+        return await show(m, "✅ proof link removed.", back_for(key))
+    if key in ("support_link", "proof_link"):
+        if val.startswith(("t.me/", "telegram.me/")):
+            val = "https://" + val
         if val.startswith("@"):
             val = "https://t.me/" + val[1:]
         if not re.match(r"^(https?://|tg://)\S+$", val):
