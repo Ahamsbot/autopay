@@ -33,7 +33,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    BufferedInputFile, CallbackQuery, FSInputFile, ChatAdministratorRights, ChatJoinRequest, InlineKeyboardButton,
+    BotCommand, BufferedInputFile, CallbackQuery, FSInputFile, ChatAdministratorRights, ChatJoinRequest, InlineKeyboardButton,
     InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestChat, LabeledPrice, Message, PreCheckoutQuery, ReplyKeyboardMarkup,
 )
 
@@ -59,6 +59,8 @@ DEFAULTS = {
     "ocr_key": "",                                 # ocr.space API key (free: https://ocr.space/ocrapi/freekey)
     "utr_help": "1",                               # "What is UTR / Transaction ID?" button (1 = on)
     "utr_help_text": "",                           # custom help text / link (empty = default text)
+    "log_manual": "",                              # log channel id for MANUAL payments
+    "log_auto": "",                                # log channel id for AUTO (api) payments
     "support_link": "",
     "proof_link": "",                              # "Proof Dekho" button ka link (channel / post)
     "qr_support": "1",                             # support button under payment page (1 = on)
@@ -118,11 +120,13 @@ def init_db():
           stars INTEGER DEFAULT 0, description TEXT DEFAULT '', active INTEGER DEFAULT 1,
           mrp REAL DEFAULT 0, group_id INTEGER DEFAULT 0)""")
     for col, ddl in (("mrp", "REAL DEFAULT 0"), ("group_id", "INTEGER DEFAULT 0"),
-                     ("group_desc", "TEXT DEFAULT ''"), ("group_btns", "TEXT DEFAULT ''")):   # upgrade old db
+                     ("group_desc", "TEXT DEFAULT ''"), ("group_btns", "TEXT DEFAULT ''"),
+                     ("sort", "INTEGER DEFAULT 0")):   # upgrade old db
         try:
             ex(f"ALTER TABLE products ADD COLUMN {col} {ddl}")
         except sqlite3.OperationalError:
             pass
+    ex("UPDATE products SET sort=id WHERE sort IS NULL OR sort=0")          # keep old order for existing products
     ex("""CREATE TABLE IF NOT EXISTS media(id INTEGER PRIMARY KEY AUTOINCREMENT, product_id INTEGER,
           role TEXT, kind TEXT, data TEXT, caption TEXT DEFAULT '')""")
     ex("""CREATE TABLE IF NOT EXISTS purchases(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
@@ -135,6 +139,11 @@ def init_db():
     ex("""CREATE TABLE IF NOT EXISTS manual_payments(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
           kind TEXT, product_id INTEGER, coupon_id INTEGER, amount REAL, utr TEXT, photo TEXT,
           status TEXT, chat_id INTEGER, ts INTEGER, reviewer INTEGER)""")
+    for col, ddl in (("log_chat", "INTEGER"), ("log_msg", "INTEGER"), ("via", "TEXT DEFAULT 'typed'")):
+        try:
+            ex(f"ALTER TABLE manual_payments ADD COLUMN {col} {ddl}")      # upgrade old db
+        except sqlite3.OperationalError:
+            pass
     ex("CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY, name TEXT, perms TEXT, added INTEGER)")
     ex("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     ex("CREATE TABLE IF NOT EXISTS del_queue(chat_id INTEGER, message_id INTEGER, at REAL)")
@@ -200,7 +209,7 @@ def perm_for(data: str):
         return "users"
     if p in ("x_coupons", "x_cnew", "x_cdel"):
         return "coupons"
-    if p in ("x_pnew", "x_prods", "x_pv", "x_ptog", "x_pclr", "x_pm", "x_pe", "x_skip", "x_done") \
+    if p in ("x_pnew", "x_prods", "x_pv", "x_ptog", "x_pclr", "x_pm", "x_pe", "x_skip", "x_done", "x_rord", "x_pmv") \
             or p.startswith("x_pg"):
         return "products"
     if p.startswith("x_bk"):
@@ -347,6 +356,149 @@ async def create_order(amount, note):
 _tasks = set()
 
 
+def bg(coro):
+    """fire-and-forget task (logging must never slow down or break a payment)."""
+    t = asyncio.create_task(coro)
+    _tasks.add(t)
+    t.add_done_callback(_tasks.discard)
+
+
+# ---------------------------- payment log channels ----------------------------
+def log_target(key):
+    v = get_s(key).strip()
+    if not v:
+        return None
+    return int(v) if re.fullmatch(r"-?\d+", v) else v
+
+
+def who_line(uid) -> str:
+    u = q("SELECT name, username FROM users WHERE id=?", (uid,), one=True)
+    if not u:
+        return f"<code>{uid}</code>"
+    un = f" (@{esc(u['username'])})" if u["username"] else ""
+    return f"{esc(u['name'] or '?')}{un} • <code>{uid}</code>"
+
+
+def what_line(kind, pid) -> str:
+    if kind == "wallet":
+        return "wallet top-up"
+    p = prod(pid)
+    return esc(p["name"]) if p else "product"
+
+
+def coupon_line(cid) -> str:
+    if not cid:
+        return ""
+    c = q("SELECT code, percent FROM coupons WHERE id=?", (cid,), one=True)
+    return f"🎟 coupon: <code>{esc(c['code'])}</code> ({c['percent']}% off)\n" if c else ""
+
+
+_EXTRA_KEY = re.compile(r"utr|rrn|ref|txn|transaction|payer|vpa|upi|paid|bank|method|app|name|phone|email", re.I)
+_SKIP_KEY = re.compile(r"qr|url|link|status|base64|signature|note|order_id|^id$|amount", re.I)
+
+
+def gw_fields(info, limit=10):
+    """Pull every useful field (utr, payer, vpa, bank ref ...) the gateway returned."""
+    out = []
+
+    def walk(d, pre=""):
+        for k, v in d.items():
+            if isinstance(v, dict):
+                walk(v, f"{pre}{k}.")
+                continue
+            if v in (None, "") or isinstance(v, (list, tuple)):
+                continue
+            if _SKIP_KEY.search(str(k)) or not _EXTRA_KEY.search(str(k)):
+                continue
+            sv = str(v)
+            if len(sv) <= 80:
+                out.append((f"{pre}{k}".replace("_", " "), sv))
+    if isinstance(info, dict):
+        walk(info)
+    return out[:limit]
+
+
+async def log_send(key, text, photo=None):
+    """Post to a log channel. Returns the sent message (or None). Never raises."""
+    target = log_target(key)
+    if target is None:
+        return None
+    try:
+        if photo:
+            return await bot.send_photo(target, photo, caption=sc(text))
+        return await bot.send_message(target, sc(text))
+    except Exception as e:
+        log.warning("log channel %s fail: %s", key, e)
+        return None
+
+
+TAGS = {"pending": "🟡 <b>PENDING</b>", "approved": "✅ <b>SUCCESS • APPROVED</b>", "rejected": "❌ <b>REJECTED</b>",
+        "paid": "✅ <b>SUCCESS • PAID</b>", "expired": "⌛ <b>EXPIRED</b>", "failed": "❌ <b>FAILED</b>",
+        "cancelled": "🚫 <b>CANCELLED</b>"}
+LINE = "━━━━━━━━━━━━━━━"
+
+
+def mp_log_caption(mp, status, by="") -> str:
+    via = "🤖 auto-detected from screenshot" if (mp["via"] or "typed") == "auto" else "⌨️ typed by user"
+    cap = (f"{TAGS.get(status, status)}\n{LINE}\n"
+           f"🧾 <b>manual payment #{mp['id']}</b>\n"
+           f"👤 {who_line(mp['user_id'])}\n"
+           f"🛍 {what_line(mp['kind'], mp['product_id'])}\n"
+           f"💰 <b>{inr(mp['amount'])}</b>\n"
+           f"{coupon_line(mp['coupon_id'])}"
+           f"🔢 utr: <code>{esc(mp['utr'])}</code>\n"
+           f"🔎 {via}\n"
+           f"🕒 {time.strftime('%d %b %Y, %I:%M %p', time.localtime(mp['ts']))}")
+    if by and status in ("approved", "rejected"):
+        cap += (f"\n{LINE}\n{'✅ approved' if status == 'approved' else '❌ rejected'} by {esc(by)}"
+                f" • {time.strftime('%d %b %I:%M %p')}")
+    return cap
+
+
+async def log_manual_new(mid):
+    mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
+    if not mp:
+        return
+    m = await log_send("log_manual", mp_log_caption(mp, "pending"), photo=mp["photo"])
+    if m:
+        ex("UPDATE manual_payments SET log_chat=?, log_msg=? WHERE id=?", (m.chat.id, m.message_id, mid))
+
+
+async def log_manual_update(mid, status, by):
+    mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
+    if not mp:
+        return
+    if mp["log_chat"] and mp["log_msg"]:
+        try:
+            await bot.edit_message_caption(chat_id=mp["log_chat"], message_id=mp["log_msg"],
+                                           caption=sc(mp_log_caption(mp, status, by)))
+            return
+        except Exception as e:
+            log.warning("log edit fail: %s", e)
+    await log_send("log_manual", mp_log_caption(mp, status, by), photo=mp["photo"])
+
+
+async def log_auto(oid, status, info=None):
+    p = q("SELECT * FROM payments WHERE order_id=?", (oid,), one=True)
+    if not p:
+        return
+    fields = gw_fields(info)
+    utr = next((v for k, v in fields if re.search(r"utr|rrn", k, re.I)), None)
+    rest = [(k, v) for k, v in fields if v != utr]
+    text = (f"{TAGS.get(status, status)}\n{LINE}\n"
+            f"🤖 <b>auto payment (upi api)</b>\n"
+            f"🧾 order: <code>{esc(oid)}</code>\n"
+            f"👤 {who_line(p['user_id'])}\n"
+            f"🛍 {what_line(p['kind'], p['product_id'])}\n"
+            f"💰 <b>{inr(p['amount'])}</b>\n"
+            f"{coupon_line(p['coupon_id'])}"
+            + (f"🔢 utr: <code>{esc(utr)}</code>\n" if utr else ""))
+    for k, v in rest:
+        text += f"▫️ {esc(k)}: <code>{esc(v)}</code>\n"
+    text += f"🕒 {time.strftime('%d %b %Y, %I:%M %p')}"
+    await log_send("log_auto", text)
+
+
 def start_watch(oid):
     t = asyncio.create_task(watch_payment(oid))
     _tasks.add(t)
@@ -372,19 +524,22 @@ async def check_order(oid) -> str:
     if p["status"] != "pending":
         return p["status"]
     st = ""
+    info = None
     try:
         res = await gw("GET", get_s("status_path").format(order_id=oid))
         d = res.get("data") if isinstance(res, dict) and isinstance(res.get("data"), dict) else res
         st = str(d.get("status", "")).lower() if isinstance(d, dict) else ""
+        info = d if isinstance(d, dict) else None
     except Exception as e:
         log.warning("status check fail %s: %s", oid, e)
     if st == "paid":                       # fulfil ONLY on strict "paid"
-        await on_paid(oid)
+        await on_paid(oid, info)
         return "paid"
     if st in ("expired", "cancelled", "failed") or time.time() > p["expires"] + 90:
         final = st or "expired"
         if ex("UPDATE payments SET status=? WHERE order_id=? AND status='pending'", (final, oid)).rowcount:
             await drop_msg(p)
+            bg(log_auto(oid, final if final in TAGS else "expired", info))
             rows = [[B("🔄 create new payment", f"rp:{oid}", "success")]]
             sr = support_row()
             if sr:
@@ -403,7 +558,7 @@ async def drop_msg(p):
             pass
 
 
-async def on_paid(oid):
+async def on_paid(oid, info=None):
     # idempotent: only the first caller flips pending -> paid
     if not ex("UPDATE payments SET status='paid' WHERE order_id=? AND status='pending'", (oid,)).rowcount:
         return
@@ -416,16 +571,12 @@ async def on_paid(oid):
     else:
         await fulfil(p["user_id"], p["chat_id"], p["product_id"], p["amount"], "upi",
                      p["coupon_id"], ref="upi-" + oid)
+    bg(log_auto(oid, "paid", info))
 
 
 async def start_upi(uid, chat_id, amount, kind, pid=0, cid=0, note=""):
-    wait = await bot.send_message(chat_id, sc("⏳ please wait, creating your payment..."))
-
-    async def clear_wait():
-        try:
-            await wait.delete()
-        except Exception:
-            pass
+    async def clear_wait():                      # loader (pay_route) already shows progress
+        return None
 
     d, err = await create_order(amount, note)
     if not d:
@@ -758,12 +909,74 @@ async def start_manual(uid, chat_id, amount, kind, pid, cid, state: FSMContext):
         await bot.send_message(chat_id, sc(caption), reply_markup=markup)
 
 
+class QRLoader:
+    """Instant 'preparing your QR' message with a small animation; removed when the QR is ready."""
+    STEPS = ["🔌 connecting to secure gateway", "🧩 generating your qr code", "🔐 securing your payment",
+             "⚡ almost ready, hold on"]
+    SPIN = "◐◓◑◒"
+
+    def __init__(self, chat_id):
+        self.chat_id, self.msg, self.task = chat_id, None, None
+
+    def _text(self, i):
+        pct = min(92, 8 + i * 11)
+        filled = pct // 10
+        bar = "▰" * filled + "▱" * (10 - filled)
+        step = self.STEPS[min(i // 2, len(self.STEPS) - 1)]
+        return (f"{self.SPIN[i % 4]} <b>QR Code / Scanner preparing…</b>\n\n"
+                f"{bar}  <b>{pct}%</b>\n{step}\n\n"
+                "<i>please wait, do not tap again ✨</i>")
+
+    async def start(self):
+        try:
+            self.msg = await bot.send_message(self.chat_id, sc(self._text(0)))
+        except Exception as e:
+            log.warning("loader send fail: %s", e)
+            return
+        self.task = asyncio.create_task(self._run())
+
+    async def _run(self):
+        i = 1
+        while True:
+            await asyncio.sleep(0.9)
+            try:
+                await self.msg.edit_text(sc(self._text(i)))
+            except Exception:
+                pass
+            i += 1
+
+    async def stop(self):
+        if self.task:
+            self.task.cancel()
+            try:
+                await self.task
+            except BaseException:
+                pass
+        if self.msg:
+            try:
+                await self.msg.delete()
+            except Exception:
+                pass
+
+
+_qr_busy = set()
+
+
 async def pay_route(uid, chat_id, amount, kind, pid, cid, note, state: FSMContext):
     """Admin decides: auto (MinorUPI API) or manual (UTR + screenshot)."""
-    if get_s("pay_mode") == "manual":
-        await start_manual(uid, chat_id, amount, kind, pid, cid, state)
-    else:
-        await start_upi(uid, chat_id, amount, kind, pid, cid, note)
+    if uid in _qr_busy:                          # user tapped again while the first QR is still being made
+        return
+    _qr_busy.add(uid)
+    loader = QRLoader(chat_id)
+    await loader.start()                         # shows up instantly, before any slow work
+    try:
+        if get_s("pay_mode") == "manual":
+            await start_manual(uid, chat_id, amount, kind, pid, cid, state)
+        else:
+            await start_upi(uid, chat_id, amount, kind, pid, cid, note)
+    finally:
+        await loader.stop()
+        _qr_busy.discard(uid)
 
 
 # ====================================================================
@@ -798,7 +1011,7 @@ async def cmd_start(m: Message, command: CommandObject, state: FSMContext):
 
 # ----- menu buttons (registered first so they work even inside a state) -----
 async def products_view(ev):
-    rows = q("SELECT * FROM products WHERE active=1 ORDER BY id")
+    rows = q("SELECT * FROM products WHERE active=1 ORDER BY sort, id")
     if not rows:
         return await show(ev, "📦 no products available yet.")
     btns = [[B(f"{p['name']} • {inr(p['price'])}", f"prod:{p['id']}", "primary")] for p in rows]
@@ -968,6 +1181,8 @@ async def c_pay_upi(c: CallbackQuery, state: FSMContext):
     p = prod(pid)
     if not p or not p["active"]:
         return await c.answer(sc("not available"), show_alert=True)
+    if c.from_user.id in _qr_busy:
+        return await c.answer(sc("⏳ your qr is being prepared, please wait..."))
     _, price, _ = calc(p, cid)
     await c.answer()
     await pay_route(c.from_user.id, c.message.chat.id, price, "product", pid, cid,
@@ -1245,13 +1460,15 @@ def utr_taken(utr) -> bool:
     return q("SELECT 1 FROM manual_payments WHERE utr=? AND status IN ('pending','approved')", (utr,), one=True) is not None
 
 
-async def submit_manual(m: Message, state: FSMContext, d: dict, utr: str):
+async def submit_manual(m: Message, state: FSMContext, d: dict, utr: str, via: str = "typed"):
     """Save the manual payment and send it to admins for approval (same as before)."""
     mid = ex("""INSERT INTO manual_payments(user_id,kind,product_id,coupon_id,amount,utr,photo,status,chat_id,ts)
                 VALUES(?,?,?,?,?,?,?,?,?,?)""",
              (m.from_user.id, d["kind"], d["pid"], d["cid"], d["amount"], utr,
               d["photo"], "pending", m.chat.id, int(time.time()))).lastrowid
+    ex("UPDATE manual_payments SET via=? WHERE id=?", (via, mid))
     await state.clear()
+    bg(log_manual_new(mid))
     sr = support_row()
     await say(m.chat.id, f"✅ <b>submitted!</b>\n\n🔢 utr: <code>{esc(utr)}</code>\n"
                          f"your payment #{mid} is waiting for admin approval. "
@@ -1274,7 +1491,21 @@ def utr_fail_markup():
     return kb(*rows)
 
 
+_shot_busy = set()
+
+
 async def process_shot(m: Message, state: FSMContext):
+    uid = m.from_user.id
+    if uid in _shot_busy:                        # 2 screenshots sent together -> don't submit twice
+        return
+    _shot_busy.add(uid)
+    try:
+        await _process_shot(m, state)
+    finally:
+        _shot_busy.discard(uid)
+
+
+async def _process_shot(m: Message, state: FSMContext):
     d = await state.get_data()
     photo = m.photo[-1].file_id
     await state.update_data(photo=photo)
@@ -1284,7 +1515,7 @@ async def process_shot(m: Message, state: FSMContext):
         if utr_taken(typed):
             await state.update_data(utr=None)
             return await show(m, "❌ this utr was already submitted. send the correct utr:", utr_fail_markup())
-        return await submit_manual(m, state, d, typed)
+        return await submit_manual(m, state, d, typed, "typed")
     if get_s("auto_utr") != "1":
         await state.set_state(US.utr)
         return await say(m.chat.id, "📸 screenshot received.\n\nnow send the <b>12-digit utr / transaction id</b> (numbers only):",
@@ -1314,7 +1545,7 @@ async def process_shot(m: Message, state: FSMContext):
             await wait.edit_text(sc(f"✅ utr verified: <code>{esc(utr)}</code>"))
     except Exception:
         pass
-    await submit_manual(m, state, d, utr)
+    await submit_manual(m, state, d, utr, "auto")
 
 
 @user.message(US.shot, F.photo)
@@ -1337,7 +1568,7 @@ async def got_utr(m: Message, state: FSMContext):
     d = await state.get_data()
     if not d.get("photo"):
         return await show(m, "📸 please send the payment screenshot first.", kb([B("❌ cancel", "mx", "danger")]))
-    await submit_manual(m, state, d, txt)
+    await submit_manual(m, state, d, txt, "typed")
 
 
 @user.message(US.shot)
@@ -1743,7 +1974,8 @@ async def p_price(m: Message, state: FSMContext):
     except Exception:
         return await show(m, "❌ send a valid price:")
     d = await state.get_data()
-    pid = ex("INSERT INTO products(name,price,active) VALUES(?,?,0)", (d["name"], price)).lastrowid
+    nxt = (q("SELECT COALESCE(MAX(sort),0)+1 n FROM products", one=True)["n"])
+    pid = ex("INSERT INTO products(name,price,active,sort) VALUES(?,?,0,?)", (d["name"], price, nxt)).lastrowid
     await state.update_data(pid=pid)
     await ask_mrp(m, state)
 
@@ -1897,11 +2129,50 @@ async def x_done(c: CallbackQuery, state: FSMContext):
 @adm.callback_query(F.data == "x_prods")
 async def x_prods(c: CallbackQuery, state: FSMContext):
     await state.clear()
-    rows = q("SELECT * FROM products ORDER BY id DESC")
+    rows = q("SELECT * FROM products ORDER BY sort, id")
     btns = [[B(f"{p['name']} • {inr(p['price'])}" + ("" if p["active"] else " (hidden)"),
                f"x_pv:{p['id']}", "primary")] for p in rows]
+    if len(rows) > 1:
+        btns.append([B("↕️ change product order", "x_rord", "success")])
     btns.append([B("🔙 admin menu", "x_menu", "danger")])
-    await show(c, "📦 <b>manage products</b>", kb(*btns))
+    await show(c, "📦 <b>manage products</b>\n\nproducts show to users in this same order.", kb(*btns))
+    await c.answer()
+
+
+async def reorder_view(ev):
+    rows = q("SELECT * FROM products ORDER BY sort, id")
+    btns = []
+    for i, p in enumerate(rows):
+        label = f"{i + 1}. {p['name']}" + ("" if p["active"] else " (hidden)")
+        btns.append([B(label, f"x_pv:{p['id']}", "primary"),
+                     B("⬆️", f"x_pmv:{p['id']}:up", "success"),
+                     B("⬇️", f"x_pmv:{p['id']}:dn", "danger")])
+    btns.append([B("🔙 back", "x_prods", "danger")])
+    await show(ev, "↕️ <b>product order</b>\n\n⬆️ move up   ⬇️ move down\n"
+                   "top of this list = top of the user's product list.", kb(*btns))
+
+
+@adm.callback_query(F.data == "x_rord")
+async def x_rord(c: CallbackQuery):
+    await reorder_view(c)
+    await c.answer()
+
+
+@adm.callback_query(F.data.startswith("x_pmv:"))
+async def x_pmv(c: CallbackQuery):
+    _, pid, way = c.data.split(":")
+    pid = int(pid)
+    ids = [r["id"] for r in q("SELECT id FROM products ORDER BY sort, id")]
+    if pid in ids:
+        i = ids.index(pid)
+        j = i - 1 if way == "up" else i + 1
+        if 0 <= j < len(ids):
+            ids[i], ids[j] = ids[j], ids[i]
+            for n, x in enumerate(ids, 1):
+                ex("UPDATE products SET sort=? WHERE id=?", (n, x))
+        else:
+            return await c.answer(sc("already at the top" if way == "up" else "already at the bottom"))
+    await reorder_view(c)
     await c.answer()
 
 
@@ -2223,6 +2494,7 @@ async def x_ma(c: CallbackQuery):
             pass
         return await c.answer(sc("already handled by another admin"), show_alert=True)
     mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
+    bg(log_manual_update(mid, st, c.from_user.full_name))
     line = ("✅ approved" if ok else "❌ rejected") + f" by {esc(c.from_user.full_name)}"
     try:
         await c.message.edit_caption(caption=sc(mp_caption(mp, line)), reply_markup=None)
@@ -2265,7 +2537,10 @@ async def pay_view(ev):
             f"auto detect from screenshot: {tick(get_s('auto_utr'))}\n"
             f"ocr api key: <code>{esc(mask(get_s('ocr_key')) if get_s('ocr_key') else 'not set (demo key)')}</code>\n"
             f"\"what is utr\" button: {tick(get_s('utr_help'))}\n"
-            f"utr help text: <code>{esc((get_s('utr_help_text') or 'default')[:80])}</code>")
+            f"utr help text: <code>{esc((get_s('utr_help_text') or 'default')[:80])}</code>\n\n"
+            "<b>log channels</b>\n"
+            f"manual payments: <code>{esc(get_s('log_manual') or 'not set')}</code>\n"
+            f"auto payments: <code>{esc(get_s('log_auto') or 'not set')}</code>")
     other = "manual" if mode == "auto" else "auto"
     await show(ev, text, kb(
         [B(f"🔀 switch to {other} mode", "x_tog:pay_mode", "success")],
@@ -2278,6 +2553,8 @@ async def pay_view(ev):
          B("🔑 ocr key", "x_set:ocr_key", "primary")],
         [B(f"❓ utr help button: {tick(get_s('utr_help'))}", "x_tog:utr_help", "success"),
          B("✏️ utr help text", "x_set:utr_help_text", "primary")],
+        [B("📣 manual log channel", "x_set:log_manual", "primary"),
+         B("📣 auto log channel", "x_set:log_auto", "primary")],
         [B("🔙 admin menu", "x_menu", "danger")]))
 
 
@@ -2339,10 +2616,39 @@ SET_HINT = {
     "manual_qr": "send your payment QR as a PHOTO (used if no upi id is set)",
     "manual_desc": "text shown under the QR (max 400 chars). send 0 to remove",
     "ocr_key": "ocr.space API key (free at ocr.space/ocrapi/freekey). send 0 to remove",
+    "log_manual": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
+    "log_auto": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "utr_help_text": "text shown when user taps 'What is UTR?' - or send a https:// link to open it instead. send 0 for default",
 }
 PAY_KEYS = {"base_url", "api_key", "status_path", "manual_upi", "manual_name", "manual_qr",
-            "manual_desc", "ocr_key", "utr_help_text", "auto_utr", "utr_help"}
+            "manual_desc", "ocr_key", "utr_help_text", "auto_utr", "utr_help", "log_manual", "log_auto"}
+LOG_KEYS = ("log_manual", "log_auto")
+
+
+async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
+    if val == "0":
+        set_s(key, "")
+        await state.clear()
+        return await show(m, "✅ log channel removed.", back_for(key))
+    fchat = getattr(getattr(m, "forward_origin", None), "chat", None)
+    if fchat:
+        target = fchat.id
+    elif re.fullmatch(r"-?\d+", val):
+        target = int(val)
+    elif re.fullmatch(r"@?[A-Za-z]\w{4,}", val):
+        target = val if val.startswith("@") else "@" + val
+    else:
+        return await show(m, "❌ send a channel id like <code>-1001234567890</code>, an @username, "
+                             "or forward a post from the channel:")
+    label = "manual" if key == "log_manual" else "auto"
+    try:
+        tm = await bot.send_message(target, sc(f"✅ <b>log channel connected</b>\n{label} payments will be logged here."))
+    except Exception as e:
+        return await show(m, "❌ could not post in that channel. add the bot as <b>admin</b> there "
+                             f"(with post permission) and try again.\n<code>{esc(str(e))[:150]}</code>")
+    set_s(key, str(tm.chat.id))
+    await state.clear()
+    await show(m, f"✅ {label} log channel saved.", back_for(key))
 
 
 @adm.callback_query(F.data.startswith("x_set:"))
@@ -2364,6 +2670,8 @@ def back_for(key):
 @adm.message(AS.setting, F.photo)
 async def got_setting_photo(m: Message, state: FSMContext):
     key = (await state.get_data())["key"]
+    if key in LOG_KEYS:
+        return await set_log_channel(m, state, key, (m.caption or "").strip())
     if key != "manual_qr":
         return await show(m, "❌ send text for this setting.")
     set_s(key, m.photo[-1].file_id)
@@ -2375,6 +2683,8 @@ async def got_setting_photo(m: Message, state: FSMContext):
 async def got_setting(m: Message, state: FSMContext):
     key = (await state.get_data())["key"]
     val = (m.text or "").strip()
+    if key in LOG_KEYS:
+        return await set_log_channel(m, state, key, val)
     if not val:
         return
     if key == "manual_qr":
@@ -2567,6 +2877,10 @@ async def main():
         start_watch(p["order_id"])
     asyncio.create_task(janitor())
     asyncio.create_task(auto_backup())
+    try:
+        await bot.set_my_commands([BotCommand(command="start", description="🚀 Start / open main menu")])
+    except Exception as e:
+        log.warning("set_my_commands fail: %s", e)
     await bot.delete_webhook(drop_pending_updates=True)
     log.info("bot started")
     await dp.start_polling(bot)
