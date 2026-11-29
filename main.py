@@ -7,6 +7,8 @@ Run     :  python main.py
 Setup   :  1) BOT_TOKEN and OWNER_IDS neeche bharo
            2) bot me "🛠 Admin Panel" -> payment settings -> mode / keys set karo
 """
+from keep_alive import keep_alive
+keep_alive()
 import asyncio
 import base64
 import html
