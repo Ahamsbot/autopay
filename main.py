@@ -38,14 +38,24 @@ from aiogram.types import (
     InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestChat, LabeledPrice, Message, PreCheckoutQuery, ReplyKeyboardMarkup,
 )
 
+# poora bot Indian time (IST) me chalega (Linux / Render par)
+os.environ["TZ"] = "Asia/Kolkata"
+try:
+    time.tzset()
+except AttributeError:       # windows par tzset nahi hota
+    pass
+
 # ============================ CONFIG ============================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_IDS = [8427715477,7406941871]          # owner(s): sab permission + admins add/edit/remove sirf inhe
 DB_PATH = "bot.db"
-AUTO_BACKUP_HOURS = 6            # owners ko har itne ghante me backup file milegi (0 = band)
+AUTO_BACKUP_HOURS = 6            # backup channel set NAHI hai to owners ko har itne ghante me backup file milegi (0 = band)
+BACKUP_CHANNEL_HOURS = 24        # backup channel set hai to har itne ghante me backup channel me upload hoga
 ORDER_EXPIRY_MIN = 10            # UPI order expiry (minutes)
 POLL_EVERY = 5                   # payment status check interval (seconds)
 INVITE_TTL = 86400               # private-group invite link validity (seconds)
+CARD_KEEP_HOURS = 24             # approved/rejected admin cards itne ghante baad delete
+MANUAL_PAGE_TTL = 3600           # manual payment QR page itne seconds baad delete
 
 DEFAULTS = {
     "base_url": "https://minorupi.onrender.com",
@@ -61,11 +71,13 @@ DEFAULTS = {
     "manual_desc": "",                             # manual mode: custom description shown under the QR
     "auto_utr": "1",                               # screenshot -> auto detect UTR (1 = on)
     "ocr_key": "",                                 # ocr.space API key (free: https://ocr.space/ocrapi/freekey)
+    "gemini_key": "",                              # optional: Google Gemini API key (free: https://aistudio.google.com/apikey) - utr detect ko aur pakka karta hai
     "utr_help": "1",                               # "What is UTR / Transaction ID?" button (1 = on)
     "utr_help_text": "",                           # custom help text / link (empty = default text)
     "log_manual": "",                              # log channel id for MANUAL payments
     "log_auto": "",                                # log channel id for AUTO (api) payments
     "log_stars": "",                               # log channel id for STARS payments
+    "backup_channel": "",                          # backup channel id (daily backup file yahin upload hogi)
     "stars_on": "1",                               # telegram stars payment option (1 = on)
     "support_link": "",
     "proof_link": "",                              # "Proof Dekho" button ka link (channel / post)
@@ -173,6 +185,15 @@ def set_s(k, v):
 
 def prod(pid):
     return q("SELECT * FROM products WHERE id=?", (pid,), one=True)
+
+
+def owned(uid, pid) -> bool:
+    """Kya user ne ye product pehle hi kharid liya hai?"""
+    return q("SELECT 1 FROM purchases WHERE user_id=? AND product_id=?", (uid, pid), one=True) is not None
+
+
+def owned_ids(uid) -> set:
+    return {r["product_id"] for r in q("SELECT DISTINCT product_id FROM purchases WHERE user_id=?", (uid,))}
 
 
 def balance_of(uid):
@@ -469,10 +490,10 @@ def mp_log_caption(mp, status, by="") -> str:
            f"🔢 utr: <code>{esc(mp['utr'])}</code>\n"
            f"🔎 {via}\n"
            f"🏦 upi {mp['slot'] or 1}\n"
-           f"🕒 {time.strftime('%d %b %Y, %I:%M %p', time.localtime(mp['ts']))}")
+           f"🕒 {ist(mp['ts'])}")
     if by and status in ("approved", "rejected"):
         cap += (f"\n{LINE}\n{'✅ approved' if status == 'approved' else '❌ rejected'} by {esc(by)}"
-                f" • {time.strftime('%d %b %I:%M %p')}")
+                f" • {ist(time.time(), '%d %b, %I:%M %p')}")
     return cap
 
 
@@ -516,7 +537,7 @@ async def log_auto(oid, status, info=None):
             + (f"🔢 utr: <code>{esc(utr)}</code>\n" if utr else ""))
     for k, v in rest:
         text += f"▫️ {esc(k)}: <code>{esc(v)}</code>\n"
-    text += f"🕒 {time.strftime('%d %b %Y, %I:%M %p')}"
+    text += f"🕒 {ist(time.time())}"
     await log_send("log_auto", text)
 
 
@@ -786,8 +807,9 @@ def product_text(p) -> str:
     if p["stars"] and get_s("stars_on") == "1":          # stars OFF -> user never sees any stars price
         box += f"\n⭐ <b>Stars</b> 👉 <b>{p['stars']}</b>"
     t = f"{top}\n\n<blockquote>{box}</blockquote>\n"
-    if p["description"]:
-        t += f"\n<blockquote>{esc(p['description'])}</blockquote>\n"
+    direct = "✅ <b>Direct Video</b> <s>No link</s>"          # description ke upar (buttons se pehle) hamesha dikhta hai
+    desc = esc(p["description"]) if p["description"] else ""
+    t += f"\n<blockquote>{direct}{chr(10) + desc if desc else ''}</blockquote>\n"
     links = link_lines(p["id"])
     if links:
         t += f"\n{links}\n"
@@ -884,7 +906,7 @@ def mp_caption(mp, status_line="") -> str:
            f"👤 {esc(u['name'] if u else '?')} (<code>{mp['user_id']}</code>)\n"
            f"🛍 {esc(what)}\n💰 {inr(mp['amount'])}\n🔢 utr: <code>{esc(mp['utr'])}</code>\n"
            f"🏦 upi {mp['slot'] or 1}\n"
-           f"🕒 {time.strftime('%d %b %H:%M', time.localtime(mp['ts']))}")
+           f"🕒 {ist(mp['ts'])}")
     if status_line:
         cap += f"\n\n{status_line}"
     return cap
@@ -953,14 +975,17 @@ async def start_manual(uid, chat_id, amount, kind, pid, cid, state: FSMContext, 
             log.warning("manual styled qr failed: %s", e)
     if photo is None and qr_id:
         photo = qr_id
+    sent = None
     try:
         if photo is not None:
-            await bot.send_photo(chat_id, photo, caption=sc(caption), reply_markup=markup)
+            sent = await bot.send_photo(chat_id, photo, caption=sc(caption), reply_markup=markup)
         else:
-            await bot.send_message(chat_id, sc(caption), reply_markup=markup)
+            sent = await bot.send_message(chat_id, sc(caption), reply_markup=markup)
     except Exception as e:
         log.warning("manual qr send fail: %s", e)
-        await bot.send_message(chat_id, sc(caption), reply_markup=markup)
+        sent = await bot.send_message(chat_id, sc(caption), reply_markup=markup)
+    if sent:                                         # purana QR page apne aap hat jayega
+        ex("INSERT INTO del_queue VALUES(?,?,?)", (chat_id, sent.message_id, time.time() + MANUAL_PAGE_TTL))
 
 
 class QRLoader:
@@ -1070,7 +1095,9 @@ async def products_view(ev):
     rows = q("SELECT * FROM products WHERE active=1 ORDER BY sort, id")
     if not rows:
         return await show(ev, "📦 no products available yet.")
-    btns = [[B(f"{p['name']} • {inr(p['price'])}", f"prod:{p['id']}", "primary")] for p in rows]
+    mine = owned_ids(ev.from_user.id)
+    btns = [[B(("✅ " if p["id"] in mine else "") + f"{p['name']} • {inr(p['price'])}",
+               f"prod:{p['id']}", "success" if p["id"] in mine else "primary")] for p in rows]
     await show(ev, "📦 <b>products</b>\n\nchoose a product 👇", kb(*btns))
 
 
@@ -1087,7 +1114,7 @@ async def purchases_view(ev):
                 GROUP BY p.id ORDER BY ts DESC""", (ev.from_user.id,))
     if not rows:
         return await show(ev, "🛒 <b>my purchases</b>\n\nyou have not bought anything yet.")
-    btns = [[B(f"{r['name']}" + (f" (x{r['n']})" if r["n"] > 1 else ""), f"mp:{r['id']}", "primary")] for r in rows]
+    btns = [[B(f"{r['name']}" + (f" (x{r['n']})" if r["n"] > 1 else ""), f"mp:{r['id']}", "success")] for r in rows]
     await show(ev, "🛒 <b>my purchases</b>\n\nyour previously bought products 👇", kb(*btns))
 
 
@@ -1172,20 +1199,28 @@ async def c_prod(c: CallbackQuery):
     p = prod(int(c.data.split(":")[1]))
     if not p or not p["active"]:
         return await c.answer(sc("not available"), show_alert=True)
-    # layout:  [ preview (left, blue) | buy now (right, green) ]
+    # layout:  [ preview (left, blue) | buy now / purchased (right, green) ]
     #          [ proof dekho (red) ]
     #          [ back (neutral) ]            -> har button ka alag rang
     row = []
     if q("SELECT 1 FROM media WHERE product_id=? AND role='preview' AND kind IN ('photo','video')",
          (p["id"],), one=True):
         row.append(B("🖼 preview", f"pv:{p['id']}", "primary"))
-    row.append(B("🛒 buy now", f"buy:{p['id']}:0", "success"))
+    if owned(c.from_user.id, p["id"]):
+        row.append(B("✅ purchased", f"own:{p['id']}", "success"))
+    else:
+        row.append(B("🛒 buy now", f"buy:{p['id']}:0", "success"))
     rows = [row]
     if get_s("proof_link"):
         rows.append([B("🧾 proof dekho", url=get_s("proof_link"), style="danger")])
     rows.append([B("🔙 back", "products")])
     await show(c, product_text(p), kb(*rows))
     await c.answer()
+
+
+@user.callback_query(F.data.startswith("own:"))
+async def c_owned(c: CallbackQuery):
+    await c.answer(sc("✅ you already purchased this. open it from My Purchases"), show_alert=True)
 
 
 @user.callback_query(F.data.startswith("pv:"))
@@ -1238,7 +1273,10 @@ async def buy_view(ev, pid, cid=0):
 @user.callback_query(F.data.startswith("buy:"))
 async def c_buy(c: CallbackQuery):
     _, pid, cid = c.data.split(":")
-    await buy_view(c, int(pid), int(cid))
+    pid = int(pid)
+    if owned(c.from_user.id, pid):
+        return await c.answer(sc("✅ you already purchased this"), show_alert=True)
+    await buy_view(c, pid, int(cid))
     await c.answer()
 
 
@@ -1249,6 +1287,8 @@ async def c_pay_upi(c: CallbackQuery, state: FSMContext):
     p = prod(pid)
     if not p or not p["active"]:
         return await c.answer(sc("not available"), show_alert=True)
+    if owned(c.from_user.id, pid):
+        return await c.answer(sc("✅ you already purchased this"), show_alert=True)
     if c.from_user.id in _qr_busy:
         return await c.answer(sc("⏳ your qr is being prepared, please wait..."))
     _, price, _ = calc(p, cid)
@@ -1264,6 +1304,8 @@ async def c_pay_stars(c: CallbackQuery):
     p = prod(pid)
     if not p or not p["active"]:
         return await c.answer(sc("not available"), show_alert=True)
+    if owned(c.from_user.id, pid):
+        return await c.answer(sc("✅ you already purchased this"), show_alert=True)
     if get_s("stars_on") != "1":
         return await c.answer(sc("stars payment is not available right now"), show_alert=True)
     _, _, stars = calc(p, cid)
@@ -1311,7 +1353,7 @@ async def log_stars_paid(uid, pid, stars, price, cid, charge):
             f"⭐ <b>{stars} stars</b> ({inr(price)})\n"
             f"{coupon_line(cid)}"
             f"🧾 charge: <code>{esc(charge)}</code>\n"
-            f"🕒 {time.strftime('%d %b %Y, %I:%M %p')}")
+            f"🕒 {ist(time.time())}")
     if log_target("log_stars") is not None:
         await log_send("log_stars", text)
     else:                                       # no log channel -> owners get it
@@ -1354,6 +1396,8 @@ async def c_pay_wallet(c: CallbackQuery):
     p = prod(pid)
     if not p or not p["active"]:
         return await c.answer(sc("not available"), show_alert=True)
+    if owned(c.from_user.id, pid):
+        return await c.answer(sc("✅ you already purchased this"), show_alert=True)
     _, price, _ = calc(p, cid)
     uid = c.from_user.id
     if price > 0:
@@ -1387,7 +1431,11 @@ async def c_renew(c: CallbackQuery, state: FSMContext):
     oid = c.data[3:]
     p = q("SELECT * FROM payments WHERE order_id=?", (oid,), one=True)
     if not p or p["user_id"] != c.from_user.id:
-        return await c.answer(sc("not found"), show_alert=True)
+        try:
+            await c.message.delete()
+        except Exception:
+            pass
+        return await c.answer(sc("this payment is expired"), show_alert=True)
     if p["kind"] == "product":
         pr = prod(p["product_id"])
         if not pr or not pr["active"]:
@@ -1419,11 +1467,9 @@ async def c_mp(c: CallbackQuery):
              (c.from_user.id, pid), one=True)
     if not p or not last["n"]:
         return await c.answer(sc("not found"), show_alert=True)
-    when = time.strftime("%d %b %Y, %H:%M", time.localtime(last["t"]))
+    when = ist(last["t"])
     text = f"🛒 <b>{esc(p['name'])}</b>\n\n📅 last bought: {when}\n🔢 times bought: {last['n']}"
     rows = [[B("📥 get again", f"mg:{pid}", "success")]]
-    if p["active"]:
-        rows.append([B("🔁 buy again", f"buy:{pid}:0", "primary")])
     rows.append([B("🔙 back", "purchases", "danger")])
     await show(c, text, kb(*rows))
     await c.answer()
@@ -1487,18 +1533,48 @@ async def got_custom(m: Message, state: FSMContext):
 
 
 # ----- UTR auto detection (screenshot -> ocr -> 12 digit utr) -----
+# Kai tarah se try karta hai: original + enhanced (dark-mode invert, upscale) + top-crop + black/white,
+# ocr.space engine 2/1, optional Gemini vision (key ho to), aur local tesseract. Har ocr text par
+# lenient parser chalta hai (O->0, l->1, spaces, 4-4-4 grouping, value next line me, etc).
 _UTR_NUM = re.compile(r"(?<![\d+])(?:\d{4}[ \-]?\d{4}[ \-]?\d{4}|\d{12})(?!\d)")
-_KEY_STRONG = re.compile(r"utr|rrn|upi\s*ref|ref(?:erence)?\.?\s*(?:no|num|id)?|bank\s*ref", re.I)
+_KEY_STRONG = re.compile(r"u\s?t\s?r|rrn|upi\s*ref|ref(?:erence)?\.?\s*(?:no|num|number|id)?|bank\s*ref", re.I)
 _KEY_WEAK = re.compile(r"transaction|txn|upi\s*(?:id|trans)|payment\s*id|order\s*id", re.I)
+_CONF = str.maketrans({"O": "0", "o": "0", "Q": "0", "D": "0", "I": "1", "l": "1", "|": "1", "!": "1",
+                       "S": "5", "s": "5", "B": "8", "Z": "2", "z": "2"})
+_DIGITISH = set("0123456789OoQDIl|!SsBZz-")
+_LEAD_NOISE = re.compile(r"^[\s:.\-#•|=]*(?:no\.?|num(?:ber)?\.?|id)?[\s:.\-#•|=]*", re.I)
 
 
-def extract_utr(text):
-    """Return a 12-digit utr found in ocr text, or None. Works for gpay/phonepe/paytm/fampay/bhim/etc."""
+def _digits_from(rest: str):
+    """rest = text right after a label. Join digit-like tokens (OCR confusions fixed) until exactly 12 digits."""
+    rest = _LEAD_NOISE.sub("", rest)
+    cum = ""
+    for tok in rest.split()[:6]:
+        if not set(tok) <= _DIGITISH or sum(ch.isdigit() for ch in tok) * 2 < len(tok):
+            break
+        cum += re.sub(r"\D", "", tok.translate(_CONF))
+        if len(cum) == 12:
+            return cum
+        if len(cum) > 12:
+            break
+    return None
+
+
+def extract_utr_scored(text):
+    """-> (score, utr) or None. score>=3 means a utr/ref label was found next to the number."""
     if not text:
         return None
     lines = text.replace("\r", "\n").split("\n")
     found = []                                   # (score, index, utr)
     for i, line in enumerate(lines):
+        # 1) label ke baad ka number (OCR galtiyan theek karke) - sabse reliable
+        for km in _KEY_STRONG.finditer(line):
+            num = _digits_from(line[km.end():])
+            if not num and not line[km.end():].strip(" :.-#•|="):          # value agli line me
+                num = _digits_from(lines[i + 1]) if i + 1 < len(lines) else None
+            if num:
+                found.append((5, i, num))
+        # 2) strict 12-digit numbers + context score
         for mm in _UTR_NUM.finditer(line):
             num = re.sub(r"\D", "", mm.group(0))
             if len(num) != 12:
@@ -1520,7 +1596,13 @@ def extract_utr(text):
     best = max(found, key=lambda t: (t[0], -t[1]))
     if best[0] == 0 and len(uniq) > 1:           # many random 12-digit numbers, no label -> don't guess
         return None
-    return best[2]
+    return best[0], best[2]
+
+
+def extract_utr(text):
+    """Return a 12-digit utr found in ocr text, or None. Works for gpay/phonepe/paytm/fampay/bhim/etc."""
+    r = extract_utr_scored(text)
+    return r[1] if r else None
 
 
 async def _ocr_space(data: bytes, engine: str) -> str:
@@ -1529,8 +1611,9 @@ async def _ocr_space(data: bytes, engine: str) -> str:
     form.add_field("language", "eng")
     form.add_field("OCREngine", engine)
     form.add_field("scale", "true")
+    form.add_field("detectOrientation", "true")
     form.add_field("file", data, filename="shot.jpg", content_type="image/jpeg")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as sess:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as sess:
         async with sess.post("https://api.ocr.space/parse/image", data=form) as r:
             j = await r.json(content_type=None)
     if j.get("IsErroredOnProcessing"):
@@ -1538,11 +1621,31 @@ async def _ocr_space(data: bytes, engine: str) -> str:
     return "\n".join(p.get("ParsedText", "") for p in j.get("ParsedResults") or [])
 
 
+async def _gemini_utr(data: bytes):
+    """Optional: Google Gemini vision (free key: aistudio.google.com/apikey). Sirf key set ho tab chalta hai."""
+    key = get_s("gemini_key").strip()
+    if not key:
+        return None
+    body = {"contents": [{"parts": [
+        {"text": "This is an Indian UPI payment screenshot. Reply with ONLY the 12-digit UTR / UPI Ref No / "
+                 "RRN / transaction reference number shown in it (digits only, no spaces). "
+                 "If there is no such 12-digit number reply NONE."},
+        {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(data).decode()}}]}],
+        "generationConfig": {"temperature": 0, "maxOutputTokens": 40}}
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as sess:
+        async with sess.post(url, json=body, headers={"x-goog-api-key": key}) as r:
+            j = await r.json(content_type=None)
+    txt = "".join(p.get("text", "") for p in (j["candidates"][0]["content"].get("parts") or []))
+    mm = re.search(r"(?<!\d)\d{12}(?!\d)", re.sub(r"(?<=\d)[ \-](?=\d)", "", txt))
+    return mm.group(0) if mm else None
+
+
 def _local_ocr(data: bytes) -> str:
     import io
     import pytesseract                           # optional (needs tesseract installed on host)
     from PIL import Image
-    return pytesseract.image_to_string(Image.open(io.BytesIO(data)))
+    return pytesseract.image_to_string(Image.open(io.BytesIO(data)), config="--psm 6")
 
 
 def _shrink(data: bytes) -> bytes:
@@ -1556,25 +1659,96 @@ def _shrink(data: bytes) -> bytes:
     return out.getvalue()
 
 
+def _prep_variants(data: bytes) -> dict:
+    """Same screenshot ke kai versions: dark-mode invert, bada (upscale), top-crop, black/white."""
+    import io
+    from PIL import Image, ImageOps, ImageFilter
+    im = ImageOps.exif_transpose(Image.open(io.BytesIO(data))).convert("RGB")
+    g = ImageOps.grayscale(im)
+    mean = sum(i * c for i, c in enumerate(g.histogram())) / max(1, g.width * g.height)
+
+    def jpg(img):
+        for qual in (90, 75, 60, 45):
+            buf = io.BytesIO()
+            img.convert("RGB").save(buf, "JPEG", quality=qual)
+            if buf.tell() <= 950_000:
+                break
+        return buf.getvalue()
+
+    def big(img):
+        k = min(3.0, max(1.0, 1600 / img.width))
+        if k > 1.05:
+            img = img.resize((int(img.width * k), int(img.height * k)), Image.LANCZOS)
+        return img
+
+    def enhance(img, invert):
+        img = big(ImageOps.autocontrast(img, cutoff=1))
+        if invert:
+            img = ImageOps.invert(img)
+        return img.filter(ImageFilter.SHARPEN)
+
+    dark = mean < 110
+    out = {"enh": jpg(enhance(g, dark)), "alt": jpg(enhance(g, not dark))}
+    if im.height / max(1, im.width) > 1.6:                       # lamba screenshot -> upar ka hissa bada karke
+        out["top"] = jpg(enhance(g.crop((0, 0, g.width, int(g.height * 0.55))), dark))
+    out["bw"] = jpg(enhance(g, dark).point(lambda p: 255 if p > 150 else 0))
+    return out
+
+
 async def detect_utr(file_id: str):
-    """Download screenshot, run ocr, return utr or None."""
+    """Download screenshot, try every ocr route, return utr or None (None = sach me padh nahi paya)."""
     try:
         buf = await bot.download(file_id)
-        data = _shrink(buf.read())
+        raw = buf.read()
+        data = _shrink(raw)
     except Exception as e:
         log.warning("shot download fail: %s", e)
         return None
-    for engine in ("2", "1"):
-        try:
-            utr = extract_utr(await _ocr_space(data, engine))
-            if utr:
-                return utr
-        except Exception as e:
-            log.warning("ocr.space (engine %s) fail: %s", engine, e)
     try:
-        return extract_utr(await asyncio.to_thread(_local_ocr, data))
-    except Exception:
-        return None
+        var = await asyncio.to_thread(_prep_variants, raw)
+    except Exception as e:
+        log.warning("shot prep fail: %s", e)
+        var = {}
+    var["orig"] = data
+    plan = [("orig", "2"), ("enh", "2"), ("gemini", ""), ("alt", "2"), ("top", "2"),
+            ("orig", "1"), ("enh", "1"), ("bw", "2"), ("local", "enh"), ("local", "alt")]
+    pool, t0, ocr_fail = {}, time.time(), 0       # pool: utr -> votes (bina label wale)
+    for name, eng in plan:
+        if time.time() - t0 > 80:
+            break
+        try:
+            if name == "gemini":
+                u = await _gemini_utr(var.get("enh") or data)
+                if u:
+                    return u
+                continue
+            if name == "local":
+                if var.get(eng):
+                    r = extract_utr_scored(await asyncio.to_thread(_local_ocr, var[eng]))
+                else:
+                    continue
+            else:
+                if name not in var or ocr_fail >= 3:
+                    continue
+                r = extract_utr_scored(await _ocr_space(var[name], eng))
+        except ImportError:
+            continue
+        except Exception as e:
+            if name != "local":
+                ocr_fail += 1
+            log.warning("ocr %s/%s fail: %s", name, eng, e)
+            continue
+        if r and r[0] >= 3:                       # label ke saath mila -> pakka
+            return r[1]
+        if r:
+            pool[r[1]] = pool.get(r[1], 0) + 1
+    if len(pool) == 1:                            # bina label, par sirf ek hi 12-digit number mila
+        return next(iter(pool))
+    if pool:
+        top = sorted(pool.items(), key=lambda kv: -kv[1])
+        if top[0][1] > top[1][1]:
+            return top[0][0]
+    return None
 
 
 def utr_taken(utr) -> bool:
@@ -1655,8 +1829,8 @@ async def _process_shot(m: Message, state: FSMContext):
     if not utr:
         await state.set_state(US.utr)
         return await reply("❌ <b>could not verify utr / transaction id</b> from this screenshot.\n\n"
-                           "please send the <b>12-digit utr number</b> here (numbers only). "
-                           "you can also send a clearer screenshot.", utr_fail_markup())
+                           "please send a <b>full & clear screenshot</b> (utr / ref no must be visible) "
+                           "or type the <b>12-digit utr number</b> here (numbers only).", utr_fail_markup())
     if utr_taken(utr):
         await state.set_state(US.utr)
         return await reply(f"❌ utr <code>{esc(utr)}</code> was already submitted.\n\n"
@@ -1993,6 +2167,7 @@ def _restore_db(path: str):
 
 def BK_KB():
     return kb([B("💾 backup now", "x_bk_now", "success")],
+              [B("📣 backup channel", "x_bkch", "primary")],
               [B("♻️ restore from file", "x_bk_res", "danger")],
               [B("🔙 admin menu", "x_menu", "danger")])
 
@@ -2004,8 +2179,22 @@ async def x_bk(c: CallbackQuery, state: FSMContext):
     await state.clear()
     n_u = q("SELECT COUNT(*) n FROM users", one=True)["n"]
     n_p = q("SELECT COUNT(*) n FROM products", one=True)["n"]
-    await show(c, f"💾 <b>backup / restore</b>\n\n👥 users: {n_u}\n📦 products: {n_p}\n\n"
+    await show(c, f"💾 <b>backup / restore</b>\n\n👥 users: {n_u}\n📦 products: {n_p}\n"
+                  f"📣 backup channel: <code>{esc(get_s('backup_channel') or 'not set')}</code>\n\n"
                   "redeploy se <b>pehle</b> backup lo, redeploy ke <b>baad</b> restore karo.", BK_KB())
+    await c.answer()
+
+
+@adm.callback_query(F.data == "x_bkch")
+async def x_bkch(c: CallbackQuery, state: FSMContext):
+    if not is_owner(c.from_user.id):
+        return await c.answer("sirf owner", show_alert=True)
+    await state.set_state(AS.setting)
+    await state.update_data(key="backup_channel")
+    await show(c, "📣 <b>backup channel</b>\n\nprivate channel banao, bot ko <b>admin</b> banao (post permission), "
+                  "phir channel id (<code>-100...</code>) bhejo ya channel ka koi post forward karo.\n"
+                  "har 24 ghante me backup file wahin upload hogi (bot me nahi).\n"
+                  "hatane ke liye 0 bhejo.", kb([B("❌ cancel", "x_bk", "danger")]))
     await c.answer()
 
 
@@ -2014,7 +2203,12 @@ async def x_bk_now(c: CallbackQuery):
     if not is_owner(c.from_user.id):
         return await c.answer("sirf owner", show_alert=True)
     await c.answer("backup ban raha hai...")
-    await send_backup(c.from_user.id, "💾 manual backup")
+    ch = log_target("backup_channel")
+    try:
+        await send_backup(ch if ch is not None else c.from_user.id,
+                          f"💾 manual backup • {ist(time.time())}")
+    except Exception as e:
+        await c.message.answer(sc(f"❌ backup send fail: {e}"))
 
 
 @adm.callback_query(F.data == "x_bk_res")
@@ -2059,20 +2253,25 @@ async def x_bk_wrong(m: Message):
 
 
 async def auto_backup():
-    if AUTO_BACKUP_HOURS <= 0:
-        return
     while True:
-        await asyncio.sleep(AUTO_BACKUP_HOURS * 3600)
+        ch = log_target("backup_channel")
+        hrs = BACKUP_CHANNEL_HOURS if ch is not None else AUTO_BACKUP_HOURS
+        if hrs <= 0:
+            await asyncio.sleep(3600)
+            continue
+        await asyncio.sleep(hrs * 3600)
         try:
             empty = (q("SELECT COUNT(*) n FROM users", one=True)["n"] == 0
                      and q("SELECT COUNT(*) n FROM products", one=True)["n"] == 0)
             if empty:       # redeploy ke baad khali db ka backup mat bhejo
                 continue
-            for oid in OWNER_IDS:
-                try:
-                    await send_backup(oid, "🕒 auto backup")
-                except Exception as e:
-                    log.warning("auto backup fail %s: %s", oid, e)
+            ch = log_target("backup_channel")
+            note = f"🕒 auto backup • {ist(time.time())}"
+            if ch is not None:                      # channel set -> sirf channel me
+                await send_backup(ch, note)
+            else:                                   # channel nahi -> purana tarika (owners)
+                for oid in OWNER_IDS:
+                    await send_backup(oid, note)
         except Exception as e:
             log.warning("auto backup error: %s", e)
 
@@ -2083,7 +2282,7 @@ DAY_FMT = "%d %b %Y, %I:%M %p"
 
 
 def ist(ts, fmt=DAY_FMT):
-    """format a unix time in IST (UTC+5:30), whatever the server timezone is."""
+    """format a unix time in IST (UTC+5:30), 12-hour AM/PM, whatever the server timezone is."""
     return time.strftime(fmt, time.gmtime(float(ts) + 19800))
 
 
@@ -2270,7 +2469,7 @@ async def x_export(c: CallbackQuery):
         s, n = spent.get(u["id"], (0, 0))
         name = str(u["name"] or "").replace('"', '""')
         lines.append(f"{u['id']},\"{name}\",{u['username'] or ''},{u['balance']},{u['refs']},"
-                     f"{time.strftime('%Y-%m-%d', time.localtime(u['joined'] or 0))},{n},{s}")
+                     f"{ist(u['joined'] or 0, '%Y-%m-%d')},{n},{s}")
     await c.message.answer_document(BufferedInputFile("\n".join(lines).encode(), "users.csv"))
     await c.answer()
 
@@ -3132,15 +3331,25 @@ async def x_ma(c: CallbackQuery):
     st = "approved" if ok else "rejected"
     if not ex("UPDATE manual_payments SET status=?, reviewer=? WHERE id=? AND status='pending'",
               (st, c.from_user.id, mid)).rowcount:
-        try:
-            await c.message.edit_reply_markup(reply_markup=None)
+        try:                                     # kisi aur admin ne action le liya -> ye card hata do
+            await c.message.delete()
         except Exception:
             pass
+        if c.message:
+            ex("DELETE FROM mp_cards WHERE chat_id=? AND message_id=?", (c.message.chat.id, c.message.message_id))
         return await c.answer(sc("already handled by another admin"), show_alert=True)
     mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
     if c.message:                                # so a swipe-reply on this card reaches the user
         ex("INSERT OR IGNORE INTO mp_cards(chat_id,message_id,mp_id) VALUES(?,?,?)",
            (c.message.chat.id, c.message.message_id, mid))
+    for r in q("SELECT chat_id, message_id FROM mp_cards WHERE mp_id=?", (mid,)):
+        if c.message and r["chat_id"] == c.message.chat.id and r["message_id"] == c.message.message_id:
+            continue                             # jisne action liya uska card rahe
+        try:
+            await bot.delete_message(r["chat_id"], r["message_id"])
+        except Exception:
+            pass
+        ex("DELETE FROM mp_cards WHERE chat_id=? AND message_id=?", (r["chat_id"], r["message_id"]))
     bg(log_manual_update(mid, st, c.from_user.full_name))
     line = ("✅ approved" if ok else "❌ rejected") + f" by {esc(c.from_user.full_name)}"
     if not ok:
@@ -3247,6 +3456,7 @@ async def pay_view(ev):
             "<b>utr auto-detect</b>\n"
             f"auto detect from screenshot: {tick(get_s('auto_utr'))}\n"
             f"ocr api key: <code>{esc(mask(get_s('ocr_key')) if get_s('ocr_key') else 'not set (demo key)')}</code>\n"
+            f"gemini api key (backup reader): <code>{esc(mask(get_s('gemini_key')) if get_s('gemini_key') else 'not set')}</code>\n"
             f"\"what is utr\" button: {tick(get_s('utr_help'))}\n"
             f"utr help text: <code>{esc((get_s('utr_help_text') or 'default')[:80])}</code>\n\n"
             "<b>log channels</b>\n"
@@ -3264,6 +3474,7 @@ async def pay_view(ev):
         [B("🖼 2nd qr image", "x_set:manual_qr2", "success")],
         [B(f"🤖 auto utr detect: {tick(get_s('auto_utr'))}", "x_tog:auto_utr", "success"),
          B("🔑 ocr key", "x_set:ocr_key", "primary")],
+        [B("🧠 gemini key (backup)", "x_set:gemini_key", "primary")],
         [B(f"❓ utr help button: {tick(get_s('utr_help'))}", "x_tog:utr_help", "success"),
          B("✏️ utr help text", "x_set:utr_help_text", "primary")],
         [B(f"⭐ telegram stars: {tick(get_s('stars_on'))}", "x_stars", "success")],
@@ -3340,21 +3551,22 @@ SET_HINT = {
     "manual_name2": "payee name for 2nd upi (0 = same as upi 1)",
     "manual_qr2": "send 2nd QR as a PHOTO (used only if no 2nd upi id). send text 0 to remove",
     "ocr_key": "ocr.space API key (free at ocr.space/ocrapi/freekey). send 0 to remove",
+    "gemini_key": "Google Gemini API key (free at aistudio.google.com/apikey) - backup screenshot reader. send 0 to remove",
     "log_manual": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "log_auto": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "log_stars": "channel id (-100...) or @username for STARS payment logs, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "utr_help_text": "text shown when user taps 'What is UTR?' - or send a https:// link to open it instead. send 0 for default",
 }
 PAY_KEYS = {"manual_upi2", "manual_name2", "manual_qr2", "base_url", "api_key", "status_path", "manual_upi", "manual_name", "manual_qr",
-            "manual_desc", "ocr_key", "utr_help_text", "auto_utr", "utr_help", "log_manual", "log_auto"}
-LOG_KEYS = ("log_manual", "log_auto", "log_stars")
+            "manual_desc", "ocr_key", "gemini_key", "utr_help_text", "auto_utr", "utr_help", "log_manual", "log_auto"}
+LOG_KEYS = ("log_manual", "log_auto", "log_stars", "backup_channel")
 
 
 async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
     if val == "0":
         set_s(key, "")
         await state.clear()
-        return await show(m, "✅ log channel removed.", back_for(key))
+        return await show(m, "✅ channel removed.", back_for(key))
     fchat = getattr(getattr(m, "forward_origin", None), "chat", None)
     if fchat:
         target = fchat.id
@@ -3365,15 +3577,18 @@ async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
     else:
         return await show(m, "❌ send a channel id like <code>-1001234567890</code>, an @username, "
                              "or forward a post from the channel:")
-    label = {"log_manual": "manual", "log_auto": "auto", "log_stars": "stars"}.get(key, "payment")
+    label = {"log_manual": "manual", "log_auto": "auto", "log_stars": "stars",
+             "backup_channel": "backup"}.get(key, "payment")
+    note = ("backups will be uploaded here." if key == "backup_channel"
+            else f"{label} payments will be logged here.")
     try:
-        tm = await bot.send_message(target, sc(f"✅ <b>log channel connected</b>\n{label} payments will be logged here."))
+        tm = await bot.send_message(target, sc(f"✅ <b>{'backup' if key == 'backup_channel' else 'log'} channel connected</b>\n{note}"))
     except Exception as e:
         return await show(m, "❌ could not post in that channel. add the bot as <b>admin</b> there "
                              f"(with post permission) and try again.\n<code>{esc(str(e))[:150]}</code>")
     set_s(key, str(tm.chat.id))
     await state.clear()
-    await show(m, f"✅ {label} log channel saved.", back_for(key))
+    await show(m, f"✅ {label} channel saved.", back_for(key))
 
 
 @adm.callback_query(F.data.startswith("x_set:"))
@@ -3391,6 +3606,8 @@ async def x_set(c: CallbackQuery, state: FSMContext):
 def back_for(key):
     if key == "log_stars":
         return kb([B("🔙 back", "x_stars", "danger")])
+    if key == "backup_channel":
+        return kb([B("🔙 back", "x_bk", "danger")])
     return kb([B("🔙 back", "x_pay" if key in PAY_KEYS else "x_settings", "danger")])
 
 
@@ -3433,7 +3650,7 @@ async def got_setting(m: Message, state: FSMContext):
         val = val.rstrip("/")
     if key == "status_path" and "{order_id}" not in val:
         return await show(m, "❌ endpoint must contain <code>{order_id}</code>")
-    if key in ("manual_desc", "ocr_key", "utr_help_text") and val == "0":
+    if key in ("manual_desc", "ocr_key", "gemini_key", "utr_help_text") and val == "0":
         set_s(key, "")
         await state.clear()
         return await show(m, f"✅ {key} cleared.", back_for(key))
@@ -3456,7 +3673,7 @@ async def got_setting(m: Message, state: FSMContext):
         return await show(m, "❌ send a valid UPI id like <code>name@bank</code>:")
     set_s(key, val)
     await state.clear()
-    if key in ("api_key", "ocr_key"):          # don't leave the key sitting in chat
+    if key in ("api_key", "ocr_key", "gemini_key"):          # don't leave the key sitting in chat
         try:
             await m.delete()
         except Exception:
@@ -3599,6 +3816,16 @@ async def no_perm(c: CallbackQuery):
     await c.answer(sc("⛔ you don't have permission"), show_alert=True)
 
 
+@fb.callback_query()
+async def dead_button(c: CallbackQuery):
+    """Koi handler match nahi hua = purana / dead button -> message hata do."""
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await c.answer(sc("this button has expired"), show_alert=True)
+
+
 # ====================================================================
 #                              BACKGROUND
 # ====================================================================
@@ -3614,6 +3841,39 @@ async def janitor():
             ex("DELETE FROM del_queue WHERE rowid=?", (r["rid"],))
 
 
+async def cleanup_once():
+    now = time.time()
+    # 1) purane approved/rejected admin cards (jinme ab koi button nahi)
+    for r in q("""SELECT c.chat_id, c.message_id FROM mp_cards c
+                  LEFT JOIN manual_payments m ON m.id=c.mp_id
+                  WHERE m.id IS NULL OR (m.status!='pending' AND m.ts<?)""",
+               (now - CARD_KEEP_HOURS * 3600,)):
+        try:
+            await bot.delete_message(r["chat_id"], r["message_id"])
+        except Exception:
+            pass
+        ex("DELETE FROM mp_cards WHERE chat_id=? AND message_id=?", (r["chat_id"], r["message_id"]))
+    # 2) jin payments ka status pending nahi, unke QR pages
+    for p in q("SELECT * FROM payments WHERE status!='pending' AND msg_id>0"):
+        await drop_msg(p)
+        ex("UPDATE payments SET msg_id=0 WHERE order_id=?", (p["order_id"],))
+    # 3) purani expired / failed payment rows (paid rows reports ke liye rehti hain)
+    ex("DELETE FROM payments WHERE status IN ('expired','cancelled','failed','renewed') AND expires<?",
+       (now - 7 * 86400,))
+    # 4) use ho chuke / expire invite links
+    ex("DELETE FROM invites WHERE (used!=0 AND ts<?) OR ts<?", (now - 86400, now - INVITE_TTL - 3600))
+
+
+async def cleanup_loop():
+    await asyncio.sleep(60)
+    while True:
+        try:
+            await cleanup_once()
+        except Exception as e:
+            log.warning("cleanup error: %s", e)
+        await asyncio.sleep(3600)
+
+
 async def main():
     global bot
     init_db()
@@ -3626,6 +3886,7 @@ async def main():
         start_watch(p["order_id"])
     asyncio.create_task(janitor())
     asyncio.create_task(auto_backup())
+    asyncio.create_task(cleanup_loop())
     try:
         await bot.set_my_commands([
             BotCommand(command="start", description="🚀 Start / open main menu"),
