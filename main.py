@@ -11,6 +11,7 @@ from keep_alive import keep_alive
 keep_alive()
 import asyncio
 import base64
+import datetime
 import html
 import json
 import logging
@@ -151,6 +152,8 @@ def init_db():
     ex("CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY, name TEXT, perms TEXT, added INTEGER)")
     ex("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     ex("CREATE TABLE IF NOT EXISTS del_queue(chat_id INTEGER, message_id INTEGER, at REAL)")
+    ex("CREATE TABLE IF NOT EXISTS mp_cards(chat_id INTEGER, message_id INTEGER, mp_id INTEGER, "
+       "PRIMARY KEY(chat_id, message_id))")
     ex("""CREATE TABLE IF NOT EXISTS invites(link TEXT PRIMARY KEY, user_id INTEGER, product_id INTEGER,
           chat_id INTEGER, used INTEGER DEFAULT 0, ts INTEGER)""")
 
@@ -184,7 +187,8 @@ def ensure_user(u) -> bool:
 
 # ---------------------------- admins & permissions ----------------------------
 PERMS = {"products": "📦 products", "users": "👥 users", "coupons": "🎟 coupons",
-         "payments": "🧾 manual payments", "settings": "⚙️ settings & api", "broadcast": "📢 broadcast"}
+         "payments": "🧾 manual payments", "settings": "⚙️ settings & api", "broadcast": "📢 broadcast",
+         "reports": "📊 reports & graph"}
 DEFAULT_PERMS = "products,users,coupons,payments,broadcast"
 
 
@@ -209,8 +213,10 @@ def all_admin_ids():
 
 def perm_for(data: str):
     p = data.split(":")[0]
-    if p in ("x_users", "x_export"):
+    if p in ("x_users", "x_export", "x_ud", "x_dm", "x_uq"):
         return "users"
+    if p in ("x_rep", "x_graph"):
+        return "reports"
     if p in ("x_coupons", "x_cnew", "x_cdel"):
         return "coupons"
     if p in ("x_pnew", "x_prods", "x_pv", "x_ptog", "x_pclr", "x_pm", "x_pe", "x_skip", "x_done", "x_rord", "x_pmv") \
@@ -268,6 +274,12 @@ def support_row(style="danger"):
     if link and get_s("qr_support") == "1":
         return [B("🆘 support", url=link, style=style)]
     return None
+
+
+def support_btn_row(style="danger"):
+    """Support button for reject / admin messages (shown whenever a support link is set)."""
+    link = get_s("support_link")
+    return [B("🆘 support", url=link, style=style)] if link else None
 
 
 UTR_HELP_DEFAULT = (
@@ -879,7 +891,9 @@ async def send_mp_card(chat_id, mp):
     if mp["status"] == "pending":
         markup = kb([B("✅ approve", f"x_ma:{mp['id']}:1", "success"), B("❌ reject", f"x_ma:{mp['id']}:0", "danger")])
     try:
-        await bot.send_photo(chat_id, mp["photo"], caption=sc(mp_caption(mp)), reply_markup=markup)
+        msg = await bot.send_photo(chat_id, mp["photo"], caption=sc(mp_caption(mp)), reply_markup=markup)
+        ex("INSERT OR REPLACE INTO mp_cards(chat_id,message_id,mp_id) VALUES(?,?,?)",
+           (chat_id, msg.message_id, mp["id"]))
     except Exception as e:
         log.warning("mp card fail %s: %s", chat_id, e)
 
@@ -1779,6 +1793,8 @@ class AS(StatesGroup):
     restore = State()
     pg_desc = State()
     pg_btn = State()
+    u_search = State()
+    dm = State()
 
 
 def admin_kb(uid):
@@ -1789,6 +1805,8 @@ def admin_kb(uid):
             btns.append(B(text, cb, style))
     pend = q("SELECT COUNT(*) n FROM manual_payments WHERE status='pending'", one=True)["n"]
     add("users", "👥 users", "x_users")
+    add("reports", "📊 daily report", "x_rep:0", "success")
+    add("reports", "📈 sales graph", "x_graph:30", "success")
     add("coupons", "🎟 coupons", "x_coupons")
     add("products", "➕ add product", "x_pnew", "success")
     add("products", "📦 manage products", "x_prods")
@@ -1810,6 +1828,48 @@ def BACK():
 async def btn_admin(m: Message, state: FSMContext):
     await state.clear()
     await show(m, "🛠 <b>admin panel</b>", admin_kb(m.from_user.id))
+
+
+async def _card_row(m: Message):
+    r = m.reply_to_message
+    if not r:
+        return None
+    return q("SELECT mp_id FROM mp_cards WHERE chat_id=? AND message_id=?", (m.chat.id, r.message_id), one=True)
+
+
+async def card_reply_filter(m: Message) -> bool:
+    return (await _card_row(m)) is not None
+
+
+SUPPORT_NOTE = ("💬 <b>अपनी बात आप support में कह सकते हैं।</b>\n"
+                "you can share your concern with support using the button below. 👇")
+
+
+@adm.message(F.reply_to_message, card_reply_filter)
+async def admin_reply_to_user(m: Message):
+    """Admin swipe-replies to a manual payment card -> text goes straight to that user (+ support button)."""
+    row = await _card_row(m)
+    mp = q("SELECT * FROM manual_payments WHERE id=?", (row["mp_id"],), one=True) if row else None
+    if not mp:
+        return
+    if mp["status"] == "pending":
+        return await m.answer(sc("⚠️ first press ✅ approve or ❌ reject on this card, "
+                                 "then reply to it to send a message to the user."))
+    uid = mp["user_id"]
+    sr = support_btn_row("primary")
+    markup = kb(sr) if sr else None
+    head = sc(f"📩 <b>message from admin</b> • payment #{mp['id']}")
+    note = sc(SUPPORT_NOTE)
+    try:
+        if m.text:
+            await bot.send_message(uid, f"{head}\n\n{esc(m.text[:3000])}\n\n{note}", reply_markup=markup)
+        else:                                   # photo / voice / file etc: copy it, then the support note
+            await bot.copy_message(uid, m.chat.id, m.message_id)
+            await bot.send_message(uid, f"{head}\n\n{note}", reply_markup=markup)
+    except Exception as e:
+        log.warning("admin reply fail %s: %s", uid, e)
+        return await m.answer(sc("❌ could not deliver (the user may have blocked the bot)."))
+    await m.answer(sc(f"✅ sent to user {uid} (payment #{mp['id']})"))
 
 
 @adm.message(Command("linkgroup"))
@@ -1958,24 +2018,450 @@ async def auto_backup():
             log.warning("auto backup error: %s", e)
 
 
-# ----- users -----
-@adm.callback_query(F.data == "x_users")
-async def x_users(c: CallbackQuery):
+# ----- users (list / detail / search / personal message) -----
+USERS_PER_PAGE = 8
+DAY_FMT = "%d %b %Y, %I:%M %p"
+
+
+def ist(ts, fmt=DAY_FMT):
+    """format a unix time in IST (UTC+5:30), whatever the server timezone is."""
+    return time.strftime(fmt, time.gmtime(float(ts) + 19800))
+
+
+def day_range(off=0):
+    """(start, end) unix times of an IST day. off=0 today, 1 yesterday ..."""
+    now = time.time() + 19800
+    start = int(now - now % 86400 - 19800) - int(off) * 86400
+    return start, start + 86400
+
+
+def topups(uid=None, t0=0, t1=4102444800):
+    """(sum, count) of approved wallet top-ups (manual + auto)."""
+    cut = ORDER_EXPIRY_MIN * 60
+    a = " AND user_id=?" if uid else ""
+    pa = (uid,) if uid else ()
+    m = q("SELECT COALESCE(SUM(amount),0) s, COUNT(*) n FROM manual_payments "
+          "WHERE kind='wallet' AND status='approved' AND ts>=? AND ts<?" + a, (t0, t1) + pa, one=True)
+    p = q("SELECT COALESCE(SUM(amount),0) s, COUNT(*) n FROM payments "
+          "WHERE kind='wallet' AND status='paid' AND expires-?>=? AND expires-?<?" + a,
+          (cut, t0, cut, t1) + pa, one=True)
+    return float(m["s"]) + float(p["s"]), int(m["n"]) + int(p["n"])
+
+
+async def users_view(ev, page=0, sort="r"):
     t = q("SELECT COUNT(*) n, COALESCE(SUM(balance),0) b FROM users", one=True)
-    rows = q("SELECT * FROM users ORDER BY joined DESC LIMIT 15")
-    lines = [f"<code>{u['id']}</code> {esc(u['name'])} • {inr(u['balance'])} • 👥{u['refs']}" for u in rows]
-    await show(c, f"👥 <b>users</b>: {t['n']}\n💰 total wallet: {inr(t['b'])}\n\nlatest 15:\n" + "\n".join(lines),
-               kb([B("📄 export all", "x_export", "success")], [B("🔙 admin menu", "x_menu", "danger")]))
+    rev = q("SELECT COALESCE(SUM(price),0) s, COUNT(DISTINCT user_id) b FROM purchases WHERE price>0", one=True)
+    pages = max(1, math.ceil(t["n"] / USERS_PER_PAGE))
+    page = min(max(int(page), 0), pages - 1)
+    order = "sp DESC, u.joined DESC" if sort == "t" else "u.joined DESC"
+    rows = q("SELECT u.*, COALESCE(s.sp,0) sp, COALESCE(s.n,0) pn FROM users u "
+             "LEFT JOIN (SELECT user_id, SUM(price) sp, COUNT(*) n FROM purchases GROUP BY user_id) s "
+             "ON s.user_id=u.id ORDER BY " + order + " LIMIT ? OFFSET ?",
+             (USERS_PER_PAGE, page * USERS_PER_PAGE))
+    btns = [[B(f"{(u['name'] or str(u['id']))[:20]} • {inr(u['sp'])} • 🛒{u['pn']}",
+               f"x_ud:{u['id']}:{page}:{sort}", "primary")] for u in rows]
+    nav = []
+    if page > 0:
+        nav.append(B("⬅️", f"x_users:{page - 1}:{sort}", "primary"))
+    nav.append(B(f"{page + 1}/{pages}", f"x_users:{page}:{sort}", "primary"))
+    if page < pages - 1:
+        nav.append(B("➡️", f"x_users:{page + 1}:{sort}", "primary"))
+    btns.append(nav)
+    btns.append([B("🕒 latest users" if sort == "t" else "🔥 top spenders",
+                   f"x_users:0:{'r' if sort == 't' else 't'}", "success"),
+                 B("🔍 find user", "x_uq", "primary")])
+    btns.append([B("📄 export all", "x_export", "success")])
+    btns.append([B("🔙 admin menu", "x_menu", "danger")])
+    head = (f"👥 <b>users</b>: {t['n']}\n"
+            f"💰 total sales: {inr(rev['s'])} • 🛍 buyers: {rev['b']}\n"
+            f"👛 total wallet: {inr(t['b'])}\n\n"
+            + ("🔥 <b>top spenders</b>" if sort == "t" else "🕒 <b>latest users</b>")
+            + " — tap a user to see details 👇")
+    await show(ev, head, kb(*btns))
+
+
+@adm.callback_query(F.data.startswith("x_users"))
+async def x_users(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    parts = c.data.split(":")
+    page = int(parts[1]) if len(parts) > 1 and parts[1].lstrip("-").isdigit() else 0
+    sort = parts[2] if len(parts) > 2 and parts[2] in ("r", "t") else "r"
+    await users_view(c, page, sort)
     await c.answer()
+
+
+async def user_detail(ev, uid, page=0, sort="r"):
+    u = q("SELECT * FROM users WHERE id=?", (uid,), one=True)
+    back = kb([B("🔙 users", f"x_users:{page}:{sort}", "danger")])
+    if not u:
+        return await show(ev, "❌ user not found.", back)
+    pur = q("SELECT pu.price, pu.method, pu.ts, p.name pname FROM purchases pu "
+            "LEFT JOIN products p ON p.id=pu.product_id WHERE pu.user_id=? ORDER BY pu.ts DESC", (uid,))
+    total = sum(float(r["price"] or 0) for r in pur)
+    tops, topn = topups(uid)
+    bym = {}
+    for r in pur:
+        bym[r["method"] or "?"] = bym.get(r["method"] or "?", 0.0) + float(r["price"] or 0)
+    meth = " • ".join(f"{esc(k)} {inr(v)}" for k, v in sorted(bym.items(), key=lambda kv: -kv[1]))
+    un = f"<code>@{esc(u['username'])}</code>" if u["username"] else "—"
+    head = (f"👤 <b>{esc(u['name'] or '?')}</b>\n"
+            f"🆔 <code>{uid}</code>\n"
+            f"🔗 username: {un}\n"
+            f"💬 <a href=\"tg://user?id={uid}\">open chat / profile link</a>\n"
+            f"📅 joined: {ist(u['joined'] or 0)}\n"
+            f"👛 wallet: {inr(u['balance'])} • 👥 referrals: {u['refs']}\n"
+            "━━━━━━━━━━━━━━━\n"
+            f"🛒 purchases: <b>{len(pur)}</b>\n"
+            f"💰 total spent: <b>{inr(total)}</b>\n"
+            + (f"💳 by method: {meth}\n" if meth else "")
+            + f"👛 wallet top-ups: {inr(tops)} ({topn})\n")
+    lines, used = [], len(head)
+    for i, r in enumerate(pur):
+        line = f"• {esc(r['pname'] or 'deleted product')} — {inr(r['price'])} ({esc(r['method'] or '?')}) • {ist(r['ts'], '%d %b %y')}"
+        if used + len(line) + 1 > 3300:
+            lines.append(f"… +{len(pur) - i} more")
+            break
+        lines.append(line)
+        used += len(line) + 1
+    text = head + ("\n🧾 <b>history</b>\n" + "\n".join(lines) if lines else "\nno purchases yet.")
+    rows = []
+    if u["username"] and re.fullmatch(r"\w{3,}", u["username"]):
+        rows.append([B("💬 open chat", url=f"https://t.me/{u['username']}", style="success")])
+    rows.append([B("📨 message via bot", f"x_dm:{uid}", "primary")])
+    rows.append([B("🔙 users", f"x_users:{page}:{sort}", "danger")])
+    await show(ev, text, kb(*rows))
+
+
+@adm.callback_query(F.data.startswith("x_ud:"))
+async def x_ud(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    parts = c.data.split(":")
+    if len(parts) < 2 or not parts[1].lstrip("-").isdigit():
+        return await c.answer()
+    page = int(parts[2]) if len(parts) > 2 and parts[2].lstrip("-").isdigit() else 0
+    sort = parts[3] if len(parts) > 3 and parts[3] in ("r", "t") else "r"
+    await user_detail(c, int(parts[1]), page, sort)
+    await c.answer()
+
+
+@adm.callback_query(F.data == "x_uq")
+async def x_uq(c: CallbackQuery, state: FSMContext):
+    await state.set_state(AS.u_search)
+    await show(c, "🔍 send the user's <b>id</b>, <b>@username</b> or part of the <b>name</b>:",
+               kb([B("❌ cancel", "x_users:0:r", "danger")]))
+    await c.answer()
+
+
+@adm.message(AS.u_search, F.text)
+async def got_u_search(m: Message, state: FSMContext):
+    t = m.text.strip().lstrip("@")
+    if not t:
+        return
+    if t.isdigit():
+        rows = q("SELECT * FROM users WHERE id=?", (int(t),))
+    else:
+        like = f"%{t}%"
+        rows = q("SELECT * FROM users WHERE username LIKE ? OR name LIKE ? LIMIT 10", (like, like))
+    if not rows:
+        return await show(m, "❌ no user found. send another id / @username / name:",
+                          kb([B("❌ cancel", "x_users:0:r", "danger")]))
+    await state.clear()
+    if len(rows) == 1:
+        return await user_detail(m, rows[0]["id"])
+    btns = [[B(f"{(u['name'] or str(u['id']))[:24]} • {u['id']}", f"x_ud:{u['id']}:0:r", "primary")] for u in rows]
+    btns.append([B("🔙 users", "x_users:0:r", "danger")])
+    await show(m, f"🔍 {len(rows)} users found 👇", kb(*btns))
+
+
+@adm.callback_query(F.data.startswith("x_dm:"))
+async def x_dm(c: CallbackQuery, state: FSMContext):
+    uid = int(c.data.split(":")[1])
+    u = q("SELECT name FROM users WHERE id=?", (uid,), one=True)
+    if not u:
+        return await c.answer(sc("user not found"), show_alert=True)
+    await state.set_state(AS.dm)
+    await state.update_data(uid=uid)
+    await show(c, f"📨 send the message for <b>{esc(u['name'] or uid)}</b> (<code>{uid}</code>).\n\n"
+                  "it goes to the user from this bot (text, photo, video or file) with a support button.",
+               kb([B("❌ cancel", f"x_ud:{uid}:0:r", "danger")]))
+    await c.answer()
+
+
+@adm.message(AS.dm)
+async def got_dm(m: Message, state: FSMContext):
+    uid = (await state.get_data()).get("uid")
+    if not uid:
+        return await state.clear()
+    sr = support_btn_row("primary")
+    try:
+        await bot.copy_message(uid, m.chat.id, m.message_id, reply_markup=kb(sr) if sr else None)
+    except Exception as e:
+        return await show(m, f"❌ could not send (user may have blocked the bot).\n<code>{esc(str(e))[:150]}</code>",
+                          kb([B("🔙 user", f"x_ud:{uid}:0:r", "danger")]))
+    await state.clear()
+    await show(m, "✅ message sent.", kb([B("👤 back to user", f"x_ud:{uid}:0:r", "success")]))
 
 
 @adm.callback_query(F.data == "x_export")
 async def x_export(c: CallbackQuery):
-    lines = ["id,name,username,balance,referrals,joined"]
+    spent = {r["user_id"]: (r["s"], r["n"]) for r in
+             q("SELECT user_id, SUM(price) s, COUNT(*) n FROM purchases GROUP BY user_id")}
+    lines = ["id,name,username,balance,referrals,joined,purchases,total_spent"]
     for u in q("SELECT * FROM users ORDER BY joined"):
-        lines.append(f"{u['id']},\"{u['name']}\",{u['username'] or ''},{u['balance']},{u['refs']},"
-                     f"{time.strftime('%Y-%m-%d', time.localtime(u['joined']))}")
+        s, n = spent.get(u["id"], (0, 0))
+        name = str(u["name"] or "").replace('"', '""')
+        lines.append(f"{u['id']},\"{name}\",{u['username'] or ''},{u['balance']},{u['refs']},"
+                     f"{time.strftime('%Y-%m-%d', time.localtime(u['joined'] or 0))},{n},{s}")
     await c.message.answer_document(BufferedInputFile("\n".join(lines).encode(), "users.csv"))
+    await c.answer()
+
+
+# ----- daily report -----
+async def report_view(ev, off=0):
+    off = max(0, int(off))
+    t0, t1 = day_range(off)
+    rows = q("SELECT pu.user_id, pu.price, pu.method, pu.ts, p.name pname, u.name uname FROM purchases pu "
+             "LEFT JOIN products p ON p.id=pu.product_id LEFT JOIN users u ON u.id=pu.user_id "
+             "WHERE pu.ts>=? AND pu.ts<? ORDER BY pu.ts", (t0, t1))
+    total = sum(float(r["price"] or 0) for r in rows)
+    buyers = len({r["user_id"] for r in rows})
+    y0, y1 = day_range(off + 1)
+    ysum = float(q("SELECT COALESCE(SUM(price),0) s FROM purchases WHERE ts>=? AND ts<?", (y0, y1), one=True)["s"])
+    if ysum > 0:
+        pct = (total - ysum) / ysum * 100
+        cmp_line = f"{'▲' if pct >= 0 else '▼'} {pct:+.1f}% (prev day {inr(ysum)})"
+    elif total > 0:
+        cmp_line = f"▲ new (prev day {inr(0)})"
+    else:
+        cmp_line = f"— (prev day {inr(ysum)})"
+    tops, topn = topups(None, t0, t1)
+    bym = {}
+    for r in rows:
+        bym[r["method"] or "?"] = bym.get(r["method"] or "?", 0.0) + float(r["price"] or 0)
+    meth = " • ".join(f"{esc(k)} {inr(v)}" for k, v in sorted(bym.items(), key=lambda kv: -kv[1]))
+    label = ist(t0, "%a, %d %b %Y") + (" (today)" if off == 0 else " (yesterday)" if off == 1 else "")
+    text = (f"📊 <b>daily report</b>\n📅 {label}\n━━━━━━━━━━━━━━━\n"
+            f"💰 sales: <b>{inr(total)}</b>\n"
+            f"🧾 orders: <b>{len(rows)}</b> • 👥 buyers: <b>{buyers}</b>\n"
+            f"📈 vs prev day: {cmp_line}\n"
+            + (f"💳 by method: {meth}\n" if meth else "")
+            + f"👛 wallet top-ups: {inr(tops)} ({topn})\n")
+    if rows:
+        prods = {}
+        for r in rows:
+            k = r["pname"] or "deleted product"
+            e = prods.setdefault(k, [0, 0.0])
+            e[0] += 1
+            e[1] += float(r["price"] or 0)
+        text += "━━━━━━━━━━━━━━━\n🛍 <b>what was bought</b>\n"
+        for k, (n, s) in sorted(prods.items(), key=lambda kv: -kv[1][1]):
+            line = f"• {esc(k)} ×{n} — {inr(s)}\n"
+            if len(text) + len(line) > 2000:
+                text += "…\n"
+                break
+            text += line
+        text += "━━━━━━━━━━━━━━━\n🧾 <b>orders</b>\n"
+        shown = 0
+        for r in reversed(rows):                 # newest first
+            line = (f"{ist(r['ts'], '%I:%M %p')} • {esc((r['uname'] or '?')[:18])} "
+                    f"(<code>{r['user_id']}</code>) • {esc(r['pname'] or '?')} • {inr(r['price'])}\n")
+            if len(text) + len(line) > 3700:
+                text += f"… +{len(rows) - shown} more\n"
+                break
+            text += line
+            shown += 1
+    else:
+        text += "━━━━━━━━━━━━━━━\nno sales on this day."
+    nav = [B("⬅️ prev day", f"x_rep:{off + 1}", "primary")]
+    if off > 0:
+        nav.append(B("next day ➡️", f"x_rep:{off - 1}", "primary"))
+    rows_kb = [nav]
+    if off > 0:
+        rows_kb.append([B("📅 today", "x_rep:0", "success")])
+    rows_kb.append([B("📈 sales graph", "x_graph:30", "success")])
+    rows_kb.append([B("🔙 admin menu", "x_menu", "danger")])
+    markup = kb(*rows_kb)
+    if isinstance(ev, CallbackQuery) and ev.message and ev.message.photo:    # coming from the graph (photo)
+        try:
+            await ev.message.delete()
+        except Exception:
+            pass
+        await ev.message.answer(sc(text), reply_markup=markup)
+    else:
+        await show(ev, text, markup)
+
+
+@adm.callback_query(F.data.startswith("x_rep"))
+async def x_rep(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    parts = c.data.split(":")
+    off = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
+    await report_view(c, off)
+    await c.answer()
+
+
+# ----- sales graph (stock-market style) -----
+def sales_series(days):
+    """[(date, amount, orders)] per IST day from the first sale (or last N days) up to today."""
+    rows = q("SELECT strftime('%Y-%m-%d', ts + 19800, 'unixepoch') d, SUM(price) s, COUNT(*) n "
+             "FROM purchases WHERE price>0 GROUP BY d ORDER BY d")
+    if not rows:
+        return []
+    by = {r["d"]: (float(r["s"]), int(r["n"])) for r in rows}
+    today = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=5, minutes=30)).date()
+    first = datetime.date.fromisoformat(rows[0]["d"])
+    start = max(first, today - datetime.timedelta(days=days - 1)) if days else first
+    out, d0 = [], start
+    while d0 <= today:
+        s, n = by.get(d0.isoformat(), (0.0, 0))
+        out.append((d0, s, n))
+        d0 += datetime.timedelta(days=1)
+    return out
+
+
+def _nice_ceil(v):
+    if v <= 0:
+        return 1.0
+    mag = 10 ** math.floor(math.log10(v))
+    for m in (1, 2, 2.5, 5, 10):
+        if v <= m * mag:
+            return float(m * mag)
+    return float(10 * mag)
+
+
+def render_sales_chart(points, title, sub, total, pct, up) -> bytes:
+    """Stock-style line chart of daily sales. points = [(date, amount, orders)]. Returns PNG bytes."""
+    import io
+    from PIL import Image, ImageDraw
+    S = 2
+    W, H = 1000 * S, 600 * S
+    col = (34, 197, 94) if up else (239, 68, 68)
+    grey = (150, 158, 178)
+    img = Image.new("RGBA", (W, H), (13, 17, 28, 255))
+    d = ImageDraw.Draw(img)
+    f_title, _ = _font(24 * S)
+    f_big, ttf = _font(60 * S)
+    f_pill, _ = _font(30 * S)
+    f_lbl, _ = _font(20 * S)
+    rs = "₹" if ttf else "Rs "
+
+    def tw(text, font):
+        b = d.textbbox((0, 0), text, font=font)
+        return b[2] - b[0]
+
+    L, R, T, Bt = 150 * S, W - 50 * S, 250 * S, H - 90 * S
+    d.text((L, 34 * S), title, font=f_title, fill=grey)
+    d.text((L, 72 * S), f"{rs}{total:,.0f}", font=f_big, fill=(255, 255, 255))
+    d.text((L, 160 * S), sub, font=f_lbl, fill=grey)
+    arrow = ("▲ " if up else "▼ ") if ttf else ("+" if up else "-")
+    ptxt = f"{arrow}{abs(pct):.1f}%"
+    pw = tw(ptxt, f_pill)
+    d.rounded_rectangle([R - pw - 50 * S, 80 * S, R, 146 * S], radius=33 * S, fill=col)
+    d.text((R - pw - 25 * S, 93 * S), ptxt, font=f_pill, fill=(255, 255, 255))
+
+    vals = [p[1] for p in points]
+    top = _nice_ceil(max(vals) * 1.1) if max(vals) > 0 else 1.0
+    for i in range(5):                                   # grid + y labels
+        y = Bt - (Bt - T) * i / 4
+        d.line([(L, y), (R, y)], fill=(38, 44, 62), width=S)
+        v = top * i / 4
+        lab = f"{v:,.0f}" if top >= 8 else f"{v:,.1f}"
+        d.text((L - 16 * S - tw(lab, f_lbl), y - 12 * S), lab, font=f_lbl, fill=grey)
+
+    n = len(points)
+
+    def X(i):
+        return (L + R) / 2 if n == 1 else L + (R - L) * i / (n - 1)
+
+    def Y(v):
+        return Bt - (Bt - T) * v / top
+
+    pts = [(X(i), Y(v)) for i, v in enumerate(vals)]
+    if n > 1:
+        ov = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+        ImageDraw.Draw(ov).polygon([(pts[0][0], Bt)] + pts + [(pts[-1][0], Bt)], fill=col + (60,))
+        img = Image.alpha_composite(img, ov)
+        d = ImageDraw.Draw(img)
+        d.line(pts, fill=col, width=5 * S, joint="curve")
+    if n <= 31:
+        for x, y in pts[:-1]:
+            d.ellipse([x - 5 * S, y - 5 * S, x + 5 * S, y + 5 * S], fill=col)
+    lx, ly = pts[-1]
+    d.ellipse([lx - 11 * S, ly - 11 * S, lx + 11 * S, ly + 11 * S], fill=(255, 255, 255))
+    d.ellipse([lx - 7 * S, ly - 7 * S, lx + 7 * S, ly + 7 * S], fill=col)
+    lab = f"{rs}{vals[-1]:,.0f}"
+    lw = tw(lab, f_lbl)
+    d.text((min(max(lx - lw / 2, L), R - lw), max(ly - 46 * S, T - 30 * S)), lab, font=f_lbl, fill=(255, 255, 255))
+
+    idxs = sorted({round(i * (n - 1) / 5) for i in range(6)}) if n > 1 else [0]
+    for i in idxs:                                       # x labels (dates)
+        lab = points[i][0].strftime("%d %b")
+        w = tw(lab, f_lbl)
+        x = min(max(X(i) - w / 2, L - 10 * S), W - 20 * S - w)
+        d.text((x, Bt + 18 * S), lab, font=f_lbl, fill=grey)
+
+    out = img.convert("RGB").resize((W // S, H // S), Image.LANCZOS)
+    buf = io.BytesIO()
+    out.save(buf, "PNG")
+    return buf.getvalue()
+
+
+@adm.callback_query(F.data.startswith("x_graph"))
+async def x_graph(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    parts = c.data.split(":")
+    days = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 30
+    if days not in (7, 30, 0):
+        days = 30
+    pts = sales_series(days)
+    if not pts:
+        return await c.answer(sc("no sales yet"), show_alert=True)
+    await c.answer()
+    vals = [p[1] for p in pts]
+    n = len(vals)
+    total, orders = sum(vals), sum(p[2] for p in pts)
+    if n >= 2:
+        h = n // 2
+        a, b = sum(vals[:h]), sum(vals[n - h:])           # first half vs last half (same length)
+        pct = (b - a) / a * 100 if a > 0 else (100.0 if b > 0 else 0.0)
+        up = b >= a
+    else:
+        pct, up = 0.0, True
+    best = max(pts, key=lambda p: p[1])
+    period = "last 7 days" if days == 7 else "last 30 days" if days == 30 else "all time"
+    title = "SALES  •  " + period.upper()
+    sub = f"{orders} orders  •  avg {total / n:,.0f}/day  •  best {best[1]:,.0f} on {best[0].strftime('%d %b')}"
+    cap = (f"📈 <b>sales graph</b> — {period}\n"
+           f"💰 total: <b>{inr(total)}</b> • 🧾 {orders} orders\n"
+           f"{'▲' if up else '▼'} trend: <b>{pct:+.1f}%</b> (2nd half vs 1st half of the period)\n"
+           f"🔝 best day: {inr(best[1])} on {best[0].strftime('%d %b %Y')}\n"
+           f"📅 average: {inr(total / n)} / day")
+
+    def gb(label, dd):
+        return B(("• " if days == dd else "") + label, f"x_graph:{dd}", "success" if days == dd else "primary")
+    markup = kb([gb("7 days", 7), gb("30 days", 30), gb("all time", 0)],
+                [B("📊 daily report", "x_rep:0", "primary"), B("🔙 admin menu", "x_gback", "danger")])
+    chat_id = c.message.chat.id
+    try:
+        png = await asyncio.to_thread(render_sales_chart, pts, title, sub, total, pct, up)
+    except Exception as e:
+        log.warning("chart render fail: %s", e)
+        return await c.message.answer(sc(cap + "\n\n(graph image could not be drawn)"), reply_markup=markup)
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await bot.send_photo(chat_id, BufferedInputFile(png, "sales.png"), caption=sc(cap), reply_markup=markup)
+
+
+@adm.callback_query(F.data == "x_gback")
+async def x_gback(c: CallbackQuery, state: FSMContext):
+    await state.clear()
+    try:
+        await c.message.delete()
+    except Exception:
+        pass
+    await bot.send_message(c.message.chat.id, sc("🛠 <b>admin panel</b>"), reply_markup=admin_kb(c.from_user.id))
     await c.answer()
 
 
@@ -2593,8 +3079,13 @@ async def x_ma(c: CallbackQuery):
             pass
         return await c.answer(sc("already handled by another admin"), show_alert=True)
     mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
+    if c.message:                                # so a swipe-reply on this card reaches the user
+        ex("INSERT OR IGNORE INTO mp_cards(chat_id,message_id,mp_id) VALUES(?,?,?)",
+           (c.message.chat.id, c.message.message_id, mid))
     bg(log_manual_update(mid, st, c.from_user.full_name))
     line = ("✅ approved" if ok else "❌ rejected") + f" by {esc(c.from_user.full_name)}"
+    if not ok:
+        line += "\n↩️ swipe-reply (reply) to this card to send the reason to the user"
     try:
         await c.message.edit_caption(caption=sc(mp_caption(mp, line)), reply_markup=None)
     except Exception as e:
@@ -2608,9 +3099,15 @@ async def x_ma(c: CallbackQuery):
             await fulfil(mp["user_id"], mp["chat_id"], mp["product_id"], mp["amount"], "manual",
                          mp["coupon_id"], ref=f"manual-{mid}")
     else:
-        sr = support_row()
-        await say(mp["chat_id"], f"❌ <b>payment #{mid} was rejected.</b>\n\nif you think this is a mistake, "
-                                 "please contact support with your screenshot.", kb(sr) if sr else None)
+        sr = support_btn_row()
+        txt = (f"❌ <b>payment #{mid} rejected</b>\n\n"
+               "🇮🇳 <b>हिंदी:</b> अगर आपने सच में payment किया है तो आप टेंशन न लें। "
+               "नीचे <b>Support</b> बटन पर क्लिक करके हमसे बात करें — आपकी problem solve हो जाएगी। 🙏\n\n"
+               "🇬🇧 <b>English:</b> if you have really made the payment, please don't worry. "
+               "tap the <b>Support</b> button below and talk to us — your issue will be resolved. 🙏")
+        if not sr:
+            txt += "\n\n⚠️ support link is not set yet — please contact the admin."
+        await say(mp["chat_id"], txt, kb(sr) if sr else None)
     await c.answer(sc(st))
 
 
@@ -2849,10 +3346,12 @@ async def got_setting(m: Message, state: FSMContext):
 async def admins_view(ev):
     rows = q("SELECT * FROM admins ORDER BY added")
     owners = ", ".join(f"<code>{o}</code>" for o in OWNER_IDS)
-    btns = [[B(f"👮 {r['name']} • {r['id']}", f"x_adm_v:{r['id']}", "primary")] for r in rows]
+    btns = [[B(f"👮 {r['name']} • {r['id']}", f"x_adm_v:{r['id']}", "primary"),
+             B("🗑 remove", f"x_adm_rm:{r['id']}", "danger")] for r in rows]
     btns.append([B("➕ add admin", "x_adm_add", "success")])
     btns.append([B("🔙 admin menu", "x_menu", "danger")])
-    await show(ev, f"👮 <b>admins</b>\n\n🔒 owners: {owners}\n\ntap an admin to edit permissions or remove.", kb(*btns))
+    note = ("tap a name to edit permissions, tap 🗑 to remove." if rows else "no extra admins yet. tap ➕ to add one.")
+    await show(ev, f"👮 <b>admins</b> (add / remove)\n\n🔒 owners: {owners}\n\n{note}", kb(*btns))
 
 
 async def admin_detail(ev, aid):
@@ -2896,8 +3395,20 @@ async def x_adm_t(c: CallbackQuery):
 @adm.callback_query(F.data.startswith("x_adm_rm:"))
 async def x_adm_rm(c: CallbackQuery):
     aid = int(c.data.split(":")[1])
-    ex("DELETE FROM admins WHERE id=?", (aid,))
-    await say(aid, "ℹ️ your admin access was removed.")
+    r = q("SELECT name FROM admins WHERE id=?", (aid,), one=True)
+    if not r:
+        await admins_view(c)
+        return await c.answer()
+    await show(c, f"🗑 remove <b>{esc(r['name'])}</b> (<code>{aid}</code>) from admins?",
+               kb([B("✅ yes, remove", f"x_adm_rmy:{aid}", "danger"), B("❌ no", "x_adm", "success")]))
+    await c.answer()
+
+
+@adm.callback_query(F.data.startswith("x_adm_rmy:"))
+async def x_adm_rmy(c: CallbackQuery):
+    aid = int(c.data.split(":")[1])
+    if ex("DELETE FROM admins WHERE id=?", (aid,)).rowcount:
+        await say(aid, "ℹ️ your admin access was removed.")
     await admins_view(c)
     await c.answer(sc("removed"))
 
