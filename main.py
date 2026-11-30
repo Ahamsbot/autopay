@@ -65,6 +65,8 @@ DEFAULTS = {
     "utr_help_text": "",                           # custom help text / link (empty = default text)
     "log_manual": "",                              # log channel id for MANUAL payments
     "log_auto": "",                                # log channel id for AUTO (api) payments
+    "log_stars": "",                               # log channel id for STARS payments
+    "stars_on": "1",                               # telegram stars payment option (1 = on)
     "support_link": "",
     "proof_link": "",                              # "Proof Dekho" button ka link (channel / post)
     "qr_support": "1",                             # support button under payment page (1 = on)
@@ -152,6 +154,8 @@ def init_db():
     ex("CREATE TABLE IF NOT EXISTS admins(id INTEGER PRIMARY KEY, name TEXT, perms TEXT, added INTEGER)")
     ex("CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT)")
     ex("CREATE TABLE IF NOT EXISTS del_queue(chat_id INTEGER, message_id INTEGER, at REAL)")
+    ex("""CREATE TABLE IF NOT EXISTS stars_payments(charge_id TEXT PRIMARY KEY, user_id INTEGER,
+          product_id INTEGER, coupon_id INTEGER, stars INTEGER, price REAL, ts INTEGER)""")
     ex("CREATE TABLE IF NOT EXISTS mp_cards(chat_id INTEGER, message_id INTEGER, mp_id INTEGER, "
        "PRIMARY KEY(chat_id, message_id))")
     ex("""CREATE TABLE IF NOT EXISTS invites(link TEXT PRIMARY KEY, user_id INTEGER, product_id INTEGER,
@@ -226,7 +230,7 @@ def perm_for(data: str):
         return "owner"
     if p in ("x_mpend", "x_ma", "x_mv"):
         return "payments"
-    if p in ("x_pay", "x_settings", "x_set", "x_tog"):
+    if p in ("x_pay", "x_settings", "x_set", "x_tog", "x_stars"):
         return "settings"
     if p == "x_bc":
         return "broadcast"
@@ -779,7 +783,7 @@ def product_text(p) -> str:
     price = (f"💰 <b>Offer</b> 👉 <b>{inr(p['price'])}</b> ✅ <s>{inr(p['mrp'])}</s> ❌"
              if p["mrp"] and p["mrp"] > p["price"] else f"💰 <b>Price</b> 👉 <b>{inr(p['price'])}</b> ✅")
     box = f"✅ <b>{esc(p['name'])}</b>\n{price}"
-    if p["stars"]:
+    if p["stars"] and get_s("stars_on") == "1":          # stars OFF -> user never sees any stars price
         box += f"\n⭐ <b>Stars</b> 👉 <b>{p['stars']}</b>"
     t = f"{top}\n\n<blockquote>{box}</blockquote>\n"
     if p["description"]:
@@ -1222,7 +1226,7 @@ async def buy_view(ev, pid, cid=0):
         rows.append([B("🎁 claim free", f"pw:{pid}:{cid}", "success")])
     else:
         rows.append([B(f"📲 pay upi qr {inr(price)}", f"pu:{pid}:{cid}", "success")])
-        if stars:
+        if stars and get_s("stars_on") == "1":
             rows.append([B(f"⭐ pay with stars ({stars})", f"ps:{pid}:{cid}", "primary")])
         rows.append([B(f"👛 pay from wallet ({inr(bal)})", f"pw:{pid}:{cid}", "primary")])
     if not cid:
@@ -1260,6 +1264,8 @@ async def c_pay_stars(c: CallbackQuery):
     p = prod(pid)
     if not p or not p["active"]:
         return await c.answer(sc("not available"), show_alert=True)
+    if get_s("stars_on") != "1":
+        return await c.answer(sc("stars payment is not available right now"), show_alert=True)
     _, _, stars = calc(p, cid)
     if stars < 1:
         return await c.answer(sc("stars price not set"), show_alert=True)
@@ -1273,21 +1279,72 @@ async def c_pay_stars(c: CallbackQuery):
 
 @user.pre_checkout_query()
 async def pre_checkout(pq: PreCheckoutQuery):
-    await pq.answer(ok=True)
+    """Last check before telegram takes the stars: product live, price unchanged, stars on."""
+    err = None
+    try:
+        _, pid, cid = pq.invoice_payload.split(":")
+        pid, cid = int(pid), int(cid)
+        p = prod(pid)
+        if pq.currency != "XTR":
+            err = "invalid currency"
+        elif get_s("stars_on") != "1":
+            err = "stars payment is not available right now"
+        elif not p or not p["active"]:
+            err = "this product is not available right now"
+        else:
+            _, _, stars = calc(p, cid)
+            if int(pq.total_amount) != int(stars):
+                err = "the price changed, please open the product again"
+    except Exception:
+        err = "invalid payment"
+    if err:
+        await pq.answer(ok=False, error_message=err[:200])
+    else:
+        await pq.answer(ok=True)
+
+
+async def log_stars_paid(uid, pid, stars, price, cid, charge):
+    text = (f"{TAGS['paid']}\n{LINE}\n"
+            f"⭐ <b>stars payment</b>\n"
+            f"👤 {who_line(uid)}\n"
+            f"🛍 {what_line('product', pid)}\n"
+            f"⭐ <b>{stars} stars</b> ({inr(price)})\n"
+            f"{coupon_line(cid)}"
+            f"🧾 charge: <code>{esc(charge)}</code>\n"
+            f"🕒 {time.strftime('%d %b %Y, %I:%M %p')}")
+    if log_target("log_stars") is not None:
+        await log_send("log_stars", text)
+    else:                                       # no log channel -> owners get it
+        for oid in OWNER_IDS:
+            await say(oid, text)
 
 
 @user.message(F.successful_payment)
 async def stars_paid(m: Message):
+    """Telegram sends this ONLY after the stars were really received - delivery happens here and nowhere earlier."""
     sp = m.successful_payment
+    if sp.currency != "XTR":
+        return
     try:
         _, pid, cid = sp.invoice_payload.split(":")
         pid, cid = int(pid), int(cid)
     except Exception:
         return
+    charge = sp.telegram_payment_charge_id
     p = prod(pid)
+    if not p:
+        for oid in OWNER_IDS:
+            await say(oid, f"⚠️ stars received but product #{pid} not found. user <code>{m.from_user.id}</code>, "
+                           f"charge <code>{esc(charge)}</code>")
+        return await say(m.chat.id, "⚠️ payment received but the product was not found. please contact support.",
+                         kb(support_btn_row()) if support_btn_row() else None)
     _, price, _ = calc(p, cid)
-    await fulfil(m.from_user.id, m.chat.id, pid, price, "stars", cid,
-                 ref="stars-" + sp.telegram_payment_charge_id)
+    first = ex("INSERT OR IGNORE INTO stars_payments(charge_id,user_id,product_id,coupon_id,stars,price,ts) "
+               "VALUES(?,?,?,?,?,?,?)",
+               (charge, m.from_user.id, pid, cid, int(sp.total_amount), price, int(time.time()))).rowcount
+    await fulfil(m.from_user.id, m.chat.id, pid, price, "stars", cid, ref="stars-" + charge)
+    if first:
+        bg(log_stars_paid(m.from_user.id, pid, int(sp.total_amount), price, cid, charge))
 
 
 @user.callback_query(F.data.startswith("pw:"))
@@ -1812,6 +1869,8 @@ def admin_kb(uid):
     add("products", "📦 manage products", "x_prods")
     add("payments", f"🧾 manual payments ({pend})", "x_mpend", "success" if pend else "primary")
     add("settings", "💳 payment settings", "x_pay", "danger")
+    add("settings", f"⭐ stars payment: {tick(get_s('stars_on'))}", "x_tog:stars_on:m",
+        "success" if get_s("stars_on") == "1" else "danger")
     add("settings", "⚙️ settings", "x_settings")
     add("broadcast", "📢 broadcast", "x_bc")
     if is_owner(uid):
@@ -3116,6 +3175,58 @@ def mask(k):
     return (k[:4] + "••••" + k[-3:]) if len(k) > 8 else ("not set" if not k else "••••")
 
 
+# ----- stars (telegram stars) settings -----
+async def bot_star_balance():
+    """Bot's Telegram Stars balance, or None if this aiogram / Bot API version can't tell."""
+    fn = getattr(bot, "get_my_star_balance", None)
+    if fn is None:
+        return None
+    try:
+        r = await fn()
+        return getattr(r, "amount", None)
+    except Exception as e:
+        log.warning("star balance fail: %s", e)
+        return None
+
+
+async def stars_view(ev):
+    me = await bot.get_me()
+    bal = await bot_star_balance()
+    tot = q("SELECT COALESCE(SUM(stars),0) s, COUNT(*) n FROM stars_payments", one=True)
+    rows = q("SELECT sp.*, u.name uname, p.name pname FROM stars_payments sp "
+             "LEFT JOIN users u ON u.id=sp.user_id LEFT JOIN products p ON p.id=sp.product_id "
+             "ORDER BY sp.ts DESC LIMIT 10")
+    text = ("⭐ <b>stars settings</b>\n\n"
+            f"status: {tick(get_s('stars_on'))}\n"
+            f"bot: @{esc(me.username)} • <code>{me.id}</code>\n"
+            f"bot stars balance: <b>{bal if bal is not None else 'see below'}</b>\n"
+            f"received via this bot: <b>⭐ {tot['s']}</b> • {tot['n']} payments\n"
+            f"stars log channel: <code>{esc(get_s('log_stars') or 'not set (owners get a message)')}</code>\n\n"
+            "<b>where do the stars go?</b>\n"
+            "telegram stars are paid to <b>this bot's own balance</b>, which belongs to the account that "
+            "owns the bot in @BotFather. there is no id to set in code. to see / withdraw them, open the bot "
+            "owner account → Settings → <b>My Stars</b> (bot balance), or the bot's profile → balance. "
+            "the product link is sent only <b>after</b> telegram confirms the stars were received.\n")
+    if rows:
+        text += "\n<b>last star payments</b>\n"
+        for r in rows:
+            line = (f"{ist(r['ts'], '%d %b %I:%M %p')} • {esc((r['uname'] or '?')[:16])} "
+                    f"(<code>{r['user_id']}</code>) • {esc(r['pname'] or '?')} • ⭐{r['stars']}\n")
+            if len(text) + len(line) > 3800:
+                break
+            text += line
+    await show(ev, text, kb(
+        [B(f"⭐ stars payment: {tick(get_s('stars_on'))}", "x_tog:stars_on", "success")],
+        [B("📣 stars log channel", "x_set:log_stars", "primary")],
+        [B("🔙 payment settings", "x_pay", "danger")]))
+
+
+@adm.callback_query(F.data == "x_stars")
+async def x_stars(c: CallbackQuery):
+    await stars_view(c)
+    await c.answer()
+
+
 async def pay_view(ev):
     mode = get_s("pay_mode")
     text = ("💳 <b>payment settings</b>\n\n"
@@ -3155,6 +3266,7 @@ async def pay_view(ev):
          B("🔑 ocr key", "x_set:ocr_key", "primary")],
         [B(f"❓ utr help button: {tick(get_s('utr_help'))}", "x_tog:utr_help", "success"),
          B("✏️ utr help text", "x_set:utr_help_text", "primary")],
+        [B(f"⭐ telegram stars: {tick(get_s('stars_on'))}", "x_stars", "success")],
         [B("📣 manual log channel", "x_set:log_manual", "primary"),
          B("📣 auto log channel", "x_set:log_auto", "primary")],
         [B("🔙 admin menu", "x_menu", "danger")]))
@@ -3195,17 +3307,24 @@ async def x_settings(c: CallbackQuery):
 
 
 TOGGLES = {"pay_mode": ("auto", "manual"), "qr_support": ("1", "0"), "protect": ("1", "0"),
-           "auto_utr": ("1", "0"), "utr_help": ("1", "0")}
+           "auto_utr": ("1", "0"), "utr_help": ("1", "0"), "stars_on": ("1", "0")}
 
 
 @adm.callback_query(F.data.startswith("x_tog:"))
 async def x_tog(c: CallbackQuery):
-    key = c.data.split(":")[1]
+    parts = c.data.split(":")
+    key = parts[1]
     if key not in TOGGLES:
         return await c.answer()
     a, b = TOGGLES[key]
     set_s(key, b if get_s(key) == a else a)
-    await (pay_view(c) if key in ("pay_mode", "auto_utr", "utr_help") else settings_view(c))
+    if key == "stars_on" and len(parts) > 2 and parts[2] == "m":     # toggled from the main admin panel
+        await show(c, "🛠 <b>admin panel</b>", admin_kb(c.from_user.id))
+        return await c.answer(sc("⭐ stars payment ON" if get_s(key) == "1" else "⭐ stars payment OFF"))
+    if key == "stars_on":
+        await stars_view(c)
+    else:
+        await (pay_view(c) if key in ("pay_mode", "auto_utr", "utr_help") else settings_view(c))
     await c.answer()
 
 
@@ -3223,11 +3342,12 @@ SET_HINT = {
     "ocr_key": "ocr.space API key (free at ocr.space/ocrapi/freekey). send 0 to remove",
     "log_manual": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "log_auto": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
+    "log_stars": "channel id (-100...) or @username for STARS payment logs, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "utr_help_text": "text shown when user taps 'What is UTR?' - or send a https:// link to open it instead. send 0 for default",
 }
 PAY_KEYS = {"manual_upi2", "manual_name2", "manual_qr2", "base_url", "api_key", "status_path", "manual_upi", "manual_name", "manual_qr",
             "manual_desc", "ocr_key", "utr_help_text", "auto_utr", "utr_help", "log_manual", "log_auto"}
-LOG_KEYS = ("log_manual", "log_auto")
+LOG_KEYS = ("log_manual", "log_auto", "log_stars")
 
 
 async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
@@ -3245,7 +3365,7 @@ async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
     else:
         return await show(m, "❌ send a channel id like <code>-1001234567890</code>, an @username, "
                              "or forward a post from the channel:")
-    label = "manual" if key == "log_manual" else "auto"
+    label = {"log_manual": "manual", "log_auto": "auto", "log_stars": "stars"}.get(key, "payment")
     try:
         tm = await bot.send_message(target, sc(f"✅ <b>log channel connected</b>\n{label} payments will be logged here."))
     except Exception as e:
@@ -3269,6 +3389,8 @@ async def x_set(c: CallbackQuery, state: FSMContext):
 
 
 def back_for(key):
+    if key == "log_stars":
+        return kb([B("🔙 back", "x_stars", "danger")])
     return kb([B("🔙 back", "x_pay" if key in PAY_KEYS else "x_settings", "danger")])
 
 
