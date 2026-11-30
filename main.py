@@ -40,7 +40,7 @@ from aiogram.types import (
 
 # ============================ CONFIG ============================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-OWNER_IDS = [6506909666,7406941871]          # owner(s): sab permission + admins add/edit/remove sirf inhe
+OWNER_IDS = [8427715477,7406941871]          # owner(s): sab permission + admins add/edit/remove sirf inhe
 DB_PATH = "bot.db"
 AUTO_BACKUP_HOURS = 6            # owners ko har itne ghante me backup file milegi (0 = band)
 ORDER_EXPIRY_MIN = 10            # UPI order expiry (minutes)
