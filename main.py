@@ -53,6 +53,7 @@ AUTO_BACKUP_HOURS = 6            # backup channel set NA ho to owners ko har itn
 BACKUP_CHANNEL_HOURS = 24        # backup channel set ho to har itne ghante me backup channel me upload hogi
 CARD_KEEP_HOURS = 24             # approved/rejected admin cards itne ghante baad delete
 MANUAL_PAGE_TTL = 3600           # manual payment QR page itne seconds baad delete
+MENU_TTL_MIN = 30                # menu / button messages itne minute (last use ke baad) me auto delete
 ORDER_EXPIRY_MIN = 10            # UPI order expiry (minutes)
 POLL_EVERY = 5                   # payment status check interval (seconds)
 INVITE_TTL = 86400               # private-group invite link validity (seconds)
@@ -175,6 +176,8 @@ def init_db():
           product_id INTEGER, coupon_id INTEGER, stars INTEGER, price REAL, ts INTEGER)""")
     ex("CREATE TABLE IF NOT EXISTS mp_cards(chat_id INTEGER, message_id INTEGER, mp_id INTEGER, "
        "PRIMARY KEY(chat_id, message_id))")
+    ex("CREATE TABLE IF NOT EXISTS ui_msgs(chat_id INTEGER, message_id INTEGER, exp REAL, "
+       "PRIMARY KEY(chat_id, message_id))")
     ex("""CREATE TABLE IF NOT EXISTS invites(link TEXT PRIMARY KEY, user_id INTEGER, product_id INTEGER,
           chat_id INTEGER, used INTEGER DEFAULT 0, ts INTEGER)""")
     for idx in ("CREATE INDEX IF NOT EXISTS i_pur_user ON purchases(user_id, product_id)",
@@ -185,6 +188,7 @@ def init_db():
                 "CREATE INDEX IF NOT EXISTS i_media_prod ON media(product_id, role)",
                 "CREATE INDEX IF NOT EXISTS i_cards_mp ON mp_cards(mp_id)",
                 "CREATE INDEX IF NOT EXISTS i_del_at ON del_queue(at)",
+                "CREATE INDEX IF NOT EXISTS i_ui_exp ON ui_msgs(exp)",
                 "CREATE INDEX IF NOT EXISTS i_inv_user ON invites(user_id, product_id)",
                 "CREATE INDEX IF NOT EXISTS i_prod_group ON products(group_id)"):
         try:
@@ -358,25 +362,58 @@ def prot() -> bool:
     return get_s("protect") == "1"
 
 
+def track(chat_id, message_id, ttl=None):
+    """button wala message yaad rakho; last use ke MENU_TTL_MIN baad auto delete hoga."""
+    try:
+        ex("INSERT OR REPLACE INTO ui_msgs(chat_id,message_id,exp) VALUES(?,?,?)",
+           (chat_id, message_id, time.time() + (MENU_TTL_MIN * 60 if ttl is None else ttl)))
+    except Exception as e:
+        log.warning("track fail: %s", e)
+
+
+async def purge_menus(chat_id, keep_id=0):
+    """is chat ke purane menu / button messages hata do (naya menu aane par)."""
+    for r in q("SELECT message_id FROM ui_msgs WHERE chat_id=? AND message_id!=?", (chat_id, keep_id)):
+        try:
+            await bot.delete_message(chat_id, r["message_id"])
+        except Exception:
+            pass
+        ex("DELETE FROM ui_msgs WHERE chat_id=? AND message_id=?", (chat_id, r["message_id"]))
+
+
 async def show(ev, text, markup=None):
     text = sc(text)
     if isinstance(ev, CallbackQuery):
+        cid, mid = ev.message.chat.id, ev.message.message_id
         try:
             await ev.message.edit_text(text, reply_markup=markup)
+            if markup:
+                track(cid, mid)                      # use hua = timer dobara shuru (purane message bhi adopt ho jate hain)
         except TelegramBadRequest as e:
             if "not modified" in str(e):
+                if markup:
+                    track(cid, mid)
                 return
-            await ev.message.answer(text, reply_markup=markup)
+            sent = await ev.message.answer(text, reply_markup=markup)
+            if markup and sent:
+                track(sent.chat.id, sent.message_id)
     else:
-        await ev.answer(text, reply_markup=markup)
+        sent = await ev.answer(text, reply_markup=markup)
+        if markup and sent:
+            track(sent.chat.id, sent.message_id)
+            bg(purge_menus(sent.chat.id, sent.message_id))   # naya menu aaya -> purane menu hat jaye
 
 
-async def say(chat_id, text, markup=None, protect=False):
+async def say(chat_id, text, markup=None, protect=False, ttl=None, keep=False):
     try:
-        return await bot.send_message(chat_id, sc(text), reply_markup=markup,
+        sent = await bot.send_message(chat_id, sc(text), reply_markup=markup,
                                       protect_content=True if protect else None)
     except Exception as e:
         log.warning("send fail %s: %s", chat_id, e)
+        return None
+    if markup and not keep:
+        track(chat_id, sent.message_id, ttl)
+    return sent
 
 
 async def send_item(chat_id, r):
@@ -890,7 +927,7 @@ async def send_group_invite(chat_id, p):
         ex("INSERT OR REPLACE INTO invites(link,user_id,product_id,chat_id,used,ts) VALUES(?,?,?,?,0,?)",
            (link.invite_link, chat_id, p["id"], gid, int(time.time())))
         rows = [[B("🔐 join private group", url=link.invite_link, style="success")]] + group_buttons(p)
-        await say(chat_id, group_msg_text(p), kb(*rows), protect=True)
+        await say(chat_id, group_msg_text(p), kb(*rows), protect=True, keep=True)
     except Exception as e:
         log.warning("invite fail: %s", e)
         await say(chat_id, "⚠️ this group/channel is being updated right now. "
@@ -1018,6 +1055,7 @@ async def start_manual(uid, chat_id, amount, kind, pid, cid, state: FSMContext, 
         sent = await bot.send_message(chat_id, sc(caption), reply_markup=markup)
     if sent:                                         # purana QR page apne aap hat jayega
         ex("INSERT INTO del_queue VALUES(?,?,?)", (chat_id, sent.message_id, time.time() + MANUAL_PAGE_TTL))
+        await state.update_data(qr_msg=sent.message_id)
 
 
 class QRLoader:
@@ -1789,6 +1827,11 @@ async def submit_manual(m: Message, state: FSMContext, d: dict, utr: str, via: s
               d["photo"], "pending", m.chat.id, int(time.time()))).lastrowid
     ex("UPDATE manual_payments SET via=?, slot=? WHERE id=?", (via, int(d.get("slot") or 1), mid))
     await state.clear()
+    if d.get("qr_msg"):                              # kaam ho gaya -> purana QR page + buttons hata do
+        try:
+            await bot.delete_message(m.chat.id, d["qr_msg"])
+        except Exception:
+            pass
     bg(log_manual_new(mid))
     sr = support_row()
     await say(m.chat.id, f"✅ <b>submitted!</b>\n\n🔢 utr: <code>{esc(utr)}</code>\n"
@@ -1847,7 +1890,10 @@ async def _process_shot(m: Message, state: FSMContext):
     async def reply(text, markup=None):
         try:
             if wait:
-                return await wait.edit_text(sc(text), reply_markup=markup)
+                r = await wait.edit_text(sc(text), reply_markup=markup)
+                if markup:
+                    track(wait.chat.id, wait.message_id)
+                return r
         except Exception:
             pass
         await say(m.chat.id, text, markup)
@@ -3404,7 +3450,7 @@ async def x_ma(c: CallbackQuery):
                "tap the <b>Support</b> button below and talk to us — your issue will be resolved. 🙏")
         if not sr:
             txt += "\n\n⚠️ support link is not set yet — please contact the admin."
-        await say(mp["chat_id"], txt, kb(sr) if sr else None)
+        await say(mp["chat_id"], txt, kb(sr) if sr else None, ttl=86400)
     await c.answer(sc(st))
 
 
@@ -3860,16 +3906,30 @@ async def dead_button(c: CallbackQuery):
 # ====================================================================
 #                              BACKGROUND
 # ====================================================================
+async def janitor_once():
+    now = time.time()
+    for r in q("SELECT rowid AS rid, * FROM del_queue WHERE at<=?", (now,)):
+        try:
+            await bot.delete_message(r["chat_id"], r["message_id"])
+        except Exception:
+            pass
+        ex("DELETE FROM del_queue WHERE rowid=?", (r["rid"],))
+    for r in q("SELECT chat_id, message_id FROM ui_msgs WHERE exp<=?", (now,)):   # purane menu / button messages
+        try:
+            await bot.delete_message(r["chat_id"], r["message_id"])
+        except Exception:
+            pass
+        ex("DELETE FROM ui_msgs WHERE chat_id=? AND message_id=?", (r["chat_id"], r["message_id"]))
+
+
 async def janitor():
     """Deletes preview messages after their TTL (survives restarts)."""
     while True:
         await asyncio.sleep(20)
-        for r in q("SELECT rowid AS rid, * FROM del_queue WHERE at<=?", (time.time(),)):
-            try:
-                await bot.delete_message(r["chat_id"], r["message_id"])
-            except Exception:
-                pass
-            ex("DELETE FROM del_queue WHERE rowid=?", (r["rid"],))
+        try:
+            await janitor_once()
+        except Exception as e:
+            log.warning("janitor error: %s", e)
 
 
 async def cleanup_once():
