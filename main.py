@@ -1288,9 +1288,25 @@ async def c_prod(c: CallbackQuery):
     await c.answer()
 
 
+_link_last = {}
+
+
 @user.callback_query(F.data.startswith("own:"))
 async def c_owned(c: CallbackQuery):
-    await c.answer(sc("✅ you already purchased this. open it from My Purchases"), show_alert=True)
+    """'purchased' dabane par: naya one-time private channel/group link (sirf isi user id ke liye)."""
+    pid = int(c.data.split(":")[1])
+    uid = c.from_user.id
+    p = prod(pid)
+    if not p or not owned(uid, pid):                    # sirf asli buyer ko link milega
+        return await c.answer(sc("not purchased"), show_alert=True)
+    if not p["group_id"]:                               # is product me private channel set nahi
+        return await c.answer(sc("✅ you already purchased this. open it from My Purchases"), show_alert=True)
+    now = time.time()
+    if now - _link_last.get(uid, 0) < 5:                # baar baar dabane par ignore (link spam / flood)
+        return await c.answer(sc("⏳ please wait a few seconds"))
+    _link_last[uid] = now
+    await c.answer(sc("🔐 sending your private channel link..."))
+    await send_group_invite(uid, p)                     # purana unused link revoke + naya 1-time link
 
 
 @user.callback_query(F.data.startswith("pv:"))
@@ -1539,7 +1555,7 @@ async def c_mp(c: CallbackQuery):
         return await c.answer(sc("not found"), show_alert=True)
     when = ist(last["t"])
     text = f"🛒 <b>{esc(p['name'])}</b>\n\n📅 last bought: {when}\n🔢 times bought: {last['n']}"
-    rows = [[B("📥 get again", f"mg:{pid}", "success")]]
+    rows = [[B("🔐 Get private channel link again" if p["group_id"] else "📥 get again", f"mg:{pid}", "success")]]
     rows.append([B("🔙 back", "purchases", "danger")])
     await show(c, text, kb(*rows))
     await c.answer()
@@ -1550,8 +1566,16 @@ async def c_mg(c: CallbackQuery):
     pid = int(c.data.split(":")[1])
     if not q("SELECT 1 FROM purchases WHERE user_id=? AND product_id=?", (c.from_user.id, pid), one=True):
         return await c.answer(sc("not purchased"), show_alert=True)
-    await deliver(c.message.chat.id, pid)
+    p = prod(pid)
+    now = time.time()
+    if now - _link_last.get(c.from_user.id, 0) < 5:
+        return await c.answer(sc("⏳ please wait a few seconds"))
+    _link_last[c.from_user.id] = now
     await c.answer()
+    if p and p["group_id"]:
+        await send_group_invite(c.from_user.id, p)      # naya one-time link, sirf isi user ke liye
+    else:
+        await deliver(c.message.chat.id, pid)
 
 
 # ----- wallet -----
@@ -1759,15 +1783,68 @@ def _prep_variants(data: bytes) -> dict:
     return out
 
 
+_HINT_NUMISH = re.compile(r"[0-9OoQDIl|!SsBZz\- ]+")
+
+
+def _text_hint(text):
+    """UTR nahi mila to OCR text dekh kar andaza: 'empty' (kuch padha nahi) / 'misread' (label hai par digits 12 nahi) / 'none'."""
+    t = (text or "").strip()
+    if len(re.sub(r"\s", "", t)) < 8:
+        return "empty"
+    for line in t.replace("\r", "\n").split("\n"):
+        for km in _KEY_STRONG.finditer(line):
+            rest = _LEAD_NOISE.sub("", line[km.end():])
+            mm = _HINT_NUMISH.match(rest)
+            if mm and sum(ch.isdigit() for ch in mm.group(0)) >= 6:
+                return "misread"
+    nums = {re.sub(r"\D", "", m.group(0)) for m in _UTR_NUM.finditer(t)}
+    if len(nums) > 1:                             # kai 12-digit number, koi label nahi -> bot guess nahi karta
+        return "multiple"
+    return "none"
+
+
+# reason code -> (english, hindi). Ye lines user ko "utr not verified" ke neeche dikhti hain.
+UTR_FAIL_REASONS = {
+    "download": ("could not download the screenshot from telegram.",
+                 "टेलीग्राम से स्क्रीनशॉट डाउनलोड नहीं हो पाया।"),
+    "ocr_down": ("our screenshot reader is busy / not responding right now (this is not your mistake).",
+                 "हमारा स्क्रीनशॉट रीडर अभी busy है / जवाब नहीं दे रहा (इसमें आपकी गलती नहीं है)।"),
+    "no_text": ("no readable text found - the screenshot is blurry, too small or cropped.",
+                "स्क्रीनशॉट में टेक्स्ट पढ़ने लायक नहीं मिला - फोटो धुंधली, छोटी या कटी हुई है।"),
+    "misread": ("utr / ref no is there but its digits were not read clearly (it must be exactly 12 digits).",
+                "UTR / Ref No दिख रहा है पर उसके अंक साफ़ नहीं पढ़े गए (ठीक 12 अंक होने चाहिए)।"),
+    "multiple": ("more than one 12-digit number found, so the bot is not sure which one is the utr.",
+                 "एक से ज़्यादा 12 अंकों के नंबर मिले, इसलिए बॉट तय नहीं कर पाया कि UTR कौन सा है।"),
+    "not_found": ("no 12-digit utr / ref no found in this screenshot - it may be cropped or hidden.",
+                  "इस स्क्रीनशॉट में 12 अंकों का UTR / Ref No नहीं मिला - शायद वह कटा हुआ या छुपा हुआ है।"),
+}
+
+
+def utr_fail_text(code):
+    en, hi = UTR_FAIL_REASONS.get(code) or UTR_FAIL_REASONS["not_found"]
+    return (
+        "❌ <b>utr not auto-verified</b>\n"
+        "❌ <b>UTR ऑटो वेरिफाई नहीं हुआ</b>\n\n"
+        f"🔎 <b>reason:</b> {en}\n"
+        f"🔎 <b>कारण:</b> {hi}\n\n"
+        "👉 <b>what to do / अब क्या करें:</b>\n"
+        "1️⃣ send the <b>payment screenshot</b> again - full & clear, utr / ref no must be visible.\n"
+        "    पेमेंट का <b>पूरा और साफ़ स्क्रीनशॉट</b> फिर से भेजें - UTR / Ref No दिखना चाहिए।\n"
+        "2️⃣ or type the <b>12-digit utr number</b> here manually (numbers only).\n"
+        "    या <b>12 अंकों का UTR नंबर</b> यहाँ खुद टाइप करके भेजें (सिर्फ़ नंबर)।\n\n"
+        "ℹ️ utr = <b>12-digit</b> number, find it in payment history → open payment → <i>UTR / UPI Ref No / Ref. No</i>.\n"
+        "ℹ️ UTR = <b>12 अंकों</b> का नंबर, पेमेंट हिस्ट्री → पेमेंट खोलें → <i>UTR / UPI Ref No / Ref. No</i>।")
+
+
 async def detect_utr(file_id: str):
-    """Download screenshot, try every ocr route, return utr or None (None = sach me padh nahi paya)."""
+    """Download screenshot, try every ocr route. Returns (utr, None) on success or (None, reason_code) on failure."""
     try:
         buf = await bot.download(file_id)
         raw = buf.read()
         data = _shrink(raw)
     except Exception as e:
         log.warning("shot download fail: %s", e)
-        return None
+        return None, "download"
     try:
         var = await asyncio.to_thread(_prep_variants, raw)
     except Exception as e:
@@ -1777,42 +1854,65 @@ async def detect_utr(file_id: str):
     plan = [("orig", "2"), ("enh", "2"), ("gemini", ""), ("alt", "2"), ("top", "2"),
             ("orig", "1"), ("enh", "1"), ("bw", "2"), ("local", "enh"), ("local", "alt")]
     pool, t0, ocr_fail = {}, time.time(), 0       # pool: utr -> votes (bina label wale)
+    diag = {"ok": 0, "empty": 0, "misread": 0, "multiple": 0, "none": 0}
+    errs = []
     for name, eng in plan:
         if time.time() - t0 > 80:
             break
+        text = None
         try:
             if name == "gemini":
                 u = await _gemini_utr(var.get("enh") or data)
+                if get_s("gemini_key").strip():      # key hi nahi to gemini chala hi nahi
+                    diag["ok"] += 1
                 if u:
-                    return u
+                    return u, None
                 continue
             if name == "local":
-                if var.get(eng):
-                    r = extract_utr_scored(await asyncio.to_thread(_local_ocr, var[eng]))
-                else:
+                if not var.get(eng):
                     continue
+                text = await asyncio.to_thread(_local_ocr, var[eng])
             else:
                 if name not in var or ocr_fail >= 3:
                     continue
-                r = extract_utr_scored(await _ocr_space(var[name], eng))
+                text = await _ocr_space(var[name], eng)
         except ImportError:
             continue
         except Exception as e:
-            if name != "local":
+            if name not in ("local", "gemini"):    # gemini/local ki galti se ocr.space band na ho
                 ocr_fail += 1
+            errs.append(f"{name}/{eng}: {str(e)[:120]}")
             log.warning("ocr %s/%s fail: %s", name, eng, e)
             continue
+        diag["ok"] += 1
+        r = extract_utr_scored(text)
         if r and r[0] >= 3:                       # label ke saath mila -> pakka
-            return r[1]
+            return r[1], None
         if r:
             pool[r[1]] = pool.get(r[1], 0) + 1
+        else:
+            diag[_text_hint(text)] += 1
     if len(pool) == 1:                            # bina label, par sirf ek hi 12-digit number mila
-        return next(iter(pool))
+        return next(iter(pool)), None
+    reason = None
     if pool:
         top = sorted(pool.items(), key=lambda kv: -kv[1])
         if top[0][1] > top[1][1]:
-            return top[0][0]
-    return None
+            return top[0][0], None
+        reason = "multiple"
+    if reason is None:
+        if diag["ok"] == 0:
+            reason = "ocr_down"                   # koi bhi ocr chala hi nahi (key/limit/timeout/network)
+        elif diag["misread"]:
+            reason = "misread"
+        elif diag["multiple"]:
+            reason = "multiple"
+        elif diag["empty"] and not diag["none"]:
+            reason = "no_text"
+        else:
+            reason = "not_found"
+    log.warning("utr not verified: reason=%s diag=%s errs=%s", reason, diag, errs)
+    return None, reason
 
 
 def utr_taken(utr) -> bool:
@@ -1885,7 +1985,7 @@ async def _process_shot(m: Message, state: FSMContext):
         return await say(m.chat.id, "📸 screenshot received.\n\nnow send the <b>12-digit utr / transaction id</b> (numbers only):",
                          utr_fail_markup())
     wait = await say(m.chat.id, "🔍 verifying utr / transaction id from your screenshot...")
-    utr = await detect_utr(photo)
+    utr, fail_reason = await detect_utr(photo)
 
     async def reply(text, markup=None):
         try:
@@ -1900,9 +2000,7 @@ async def _process_shot(m: Message, state: FSMContext):
 
     if not utr:
         await state.set_state(US.utr)
-        return await reply("❌ <b>could not verify utr / transaction id</b> from this screenshot.\n\n"
-                           "please send a <b>full & clear screenshot</b> (utr / ref no must be visible) "
-                           "or type the <b>12-digit utr number</b> here (numbers only).", utr_fail_markup())
+        return await reply(utr_fail_text(fail_reason), utr_fail_markup())
     if utr_taken(utr):
         await state.set_state(US.utr)
         return await reply(f"❌ utr <code>{esc(utr)}</code> was already submitted.\n\n"
