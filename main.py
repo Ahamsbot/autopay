@@ -38,24 +38,24 @@ from aiogram.types import (
     InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestChat, LabeledPrice, Message, PreCheckoutQuery, ReplyKeyboardMarkup,
 )
 
-# poora bot Indian time (IST) me chalega (Linux / Render par)
+# poora bot Indian time (IST) me chale (Linux / Render par)
 os.environ["TZ"] = "Asia/Kolkata"
 try:
     time.tzset()
-except AttributeError:       # windows par tzset nahi hota
+except AttributeError:          # windows par tzset nahi hota (ist() helper phir bhi sahi time dega)
     pass
 
 # ============================ CONFIG ============================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 OWNER_IDS = [8427715477,7406941871]          # owner(s): sab permission + admins add/edit/remove sirf inhe
 DB_PATH = "bot.db"
-AUTO_BACKUP_HOURS = 6            # backup channel set NAHI hai to owners ko har itne ghante me backup file milegi (0 = band)
-BACKUP_CHANNEL_HOURS = 24        # backup channel set hai to har itne ghante me backup channel me upload hoga
+AUTO_BACKUP_HOURS = 6            # backup channel set NA ho to owners ko har itne ghante me backup file milegi (0 = band)
+BACKUP_CHANNEL_HOURS = 24        # backup channel set ho to har itne ghante me backup channel me upload hogi
+CARD_KEEP_HOURS = 24             # approved/rejected admin cards itne ghante baad delete
+MANUAL_PAGE_TTL = 3600           # manual payment QR page itne seconds baad delete
 ORDER_EXPIRY_MIN = 10            # UPI order expiry (minutes)
 POLL_EVERY = 5                   # payment status check interval (seconds)
 INVITE_TTL = 86400               # private-group invite link validity (seconds)
-CARD_KEEP_HOURS = 24             # approved/rejected admin cards itne ghante baad delete
-MANUAL_PAGE_TTL = 3600           # manual payment QR page itne seconds baad delete
 
 DEFAULTS = {
     "base_url": "https://minorupi.onrender.com",
@@ -77,7 +77,7 @@ DEFAULTS = {
     "log_manual": "",                              # log channel id for MANUAL payments
     "log_auto": "",                                # log channel id for AUTO (api) payments
     "log_stars": "",                               # log channel id for STARS payments
-    "backup_channel": "",                          # backup channel id (daily backup file yahin upload hogi)
+    "backup_channel": "",                          # backup channel id (24 hr backup yahin upload hoga)
     "stars_on": "1",                               # telegram stars payment option (1 = on)
     "support_link": "",
     "proof_link": "",                              # "Proof Dekho" button ka link (channel / post)
@@ -118,6 +118,11 @@ def inr(x) -> str:
 # ---------------------------- database ----------------------------
 db = sqlite3.connect(DB_PATH, check_same_thread=False, isolation_level=None)
 db.row_factory = sqlite3.Row
+for _p in ("journal_mode=WAL", "synchronous=NORMAL", "temp_store=MEMORY", "cache_size=-16000"):
+    try:
+        db.execute("PRAGMA " + _p)
+    except sqlite3.Error:
+        pass
 
 
 def ex(sql, args=()):
@@ -172,15 +177,37 @@ def init_db():
        "PRIMARY KEY(chat_id, message_id))")
     ex("""CREATE TABLE IF NOT EXISTS invites(link TEXT PRIMARY KEY, user_id INTEGER, product_id INTEGER,
           chat_id INTEGER, used INTEGER DEFAULT 0, ts INTEGER)""")
+    for idx in ("CREATE INDEX IF NOT EXISTS i_pur_user ON purchases(user_id, product_id)",
+                "CREATE INDEX IF NOT EXISTS i_pur_ts ON purchases(ts)",
+                "CREATE INDEX IF NOT EXISTS i_mp_status ON manual_payments(status, utr)",
+                "CREATE INDEX IF NOT EXISTS i_mp_ts ON manual_payments(ts)",
+                "CREATE INDEX IF NOT EXISTS i_pay_status ON payments(status)",
+                "CREATE INDEX IF NOT EXISTS i_media_prod ON media(product_id, role)",
+                "CREATE INDEX IF NOT EXISTS i_cards_mp ON mp_cards(mp_id)",
+                "CREATE INDEX IF NOT EXISTS i_del_at ON del_queue(at)",
+                "CREATE INDEX IF NOT EXISTS i_inv_user ON invites(user_id, product_id)",
+                "CREATE INDEX IF NOT EXISTS i_prod_group ON products(group_id)"):
+        try:
+            ex(idx)
+        except sqlite3.Error:
+            pass
+
+
+_S = {}                                          # settings cache (DB hit sirf pehli baar)
 
 
 def get_s(k):
+    if k in _S:
+        return _S[k]
     r = q("SELECT v FROM settings WHERE k=?", (k,), one=True)
-    return r["v"] if r else DEFAULTS.get(k, "")
+    v = r["v"] if r else DEFAULTS.get(k, "")
+    _S[k] = v
+    return v
 
 
 def set_s(k, v):
     ex("INSERT INTO settings(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v", (k, v))
+    _S.pop(k, None)
 
 
 def prod(pid):
@@ -188,7 +215,7 @@ def prod(pid):
 
 
 def owned(uid, pid) -> bool:
-    """Kya user ne ye product pehle hi kharid liya hai?"""
+    """user ne ye product pehle se kharid rakha hai?"""
     return q("SELECT 1 FROM purchases WHERE user_id=? AND product_id=?", (uid, pid), one=True) is not None
 
 
@@ -369,16 +396,26 @@ async def send_item(chat_id, r):
 
 
 # ---------------------------- MinorUPI gateway ----------------------------
+_http = None
+
+
+def http():
+    """ek hi shared aiohttp session (har request par naya session nahi banta = fast)."""
+    global _http
+    if _http is None or _http.closed:
+        _http = aiohttp.ClientSession(connector=aiohttp.TCPConnector(limit=50, ttl_dns_cache=300))
+    return _http
+
+
 async def gw(method, path, **kw):
     base = get_s("base_url").rstrip("/")
     headers = {"Authorization": f"Bearer {get_s('api_key')}"}
     timeout = aiohttp.ClientTimeout(total=60)   # render free tier cold start
-    async with aiohttp.ClientSession(timeout=timeout) as s:
-        async with s.request(method, base + path, headers=headers, **kw) as r:
-            try:
-                return await r.json(content_type=None)
-            except Exception:
-                return {"success": False, "error": (await r.text())[:200]}
+    async with http().request(method, base + path, headers=headers, timeout=timeout, **kw) as r:
+        try:
+            return await r.json(content_type=None)
+        except Exception:
+            return {"success": False, "error": (await r.text())[:200]}
 
 
 async def create_order(amount, note):
@@ -617,12 +654,8 @@ async def on_paid(oid, info=None):
 
 
 async def start_upi(uid, chat_id, amount, kind, pid=0, cid=0, note=""):
-    async def clear_wait():                      # loader (pay_route) already shows progress
-        return None
-
     d, err = await create_order(amount, note)
     if not d:
-        await clear_wait()
         await say(chat_id, f"❌ payment gateway error.\n<code>{esc(err)[:200]}</code>\ntry again later or contact support.",
                   kb(support_row()) if support_row() else None)
         return
@@ -660,7 +693,6 @@ async def start_upi(uid, chat_id, amount, kind, pid=0, cid=0, note=""):
             log.warning("qr send fail: %s", e)
     if not msg:
         msg = await bot.send_message(chat_id, sc(caption), reply_markup=markup)
-    await clear_wait()
     ex("INSERT OR REPLACE INTO payments VALUES(?,?,?,?,?,?,?,?,?,?)",
        (oid, uid, kind, pid, cid, float(amount), "pending", chat_id, msg.message_id,
         time.time() + ORDER_EXPIRY_MIN * 60))
@@ -906,7 +938,7 @@ def mp_caption(mp, status_line="") -> str:
            f"👤 {esc(u['name'] if u else '?')} (<code>{mp['user_id']}</code>)\n"
            f"🛍 {esc(what)}\n💰 {inr(mp['amount'])}\n🔢 utr: <code>{esc(mp['utr'])}</code>\n"
            f"🏦 upi {mp['slot'] or 1}\n"
-           f"🕒 {ist(mp['ts'])}")
+           f"🕒 {ist(mp['ts'], '%d %b %Y, %I:%M %p')}")
     if status_line:
         cap += f"\n\n{status_line}"
     return cap
@@ -1273,10 +1305,10 @@ async def buy_view(ev, pid, cid=0):
 @user.callback_query(F.data.startswith("buy:"))
 async def c_buy(c: CallbackQuery):
     _, pid, cid = c.data.split(":")
-    pid = int(pid)
+    pid, cid = int(pid), int(cid)
     if owned(c.from_user.id, pid):
         return await c.answer(sc("✅ you already purchased this"), show_alert=True)
-    await buy_view(c, pid, int(cid))
+    await buy_view(c, pid, cid)
     await c.answer()
 
 
@@ -1599,12 +1631,6 @@ def extract_utr_scored(text):
     return best[0], best[2]
 
 
-def extract_utr(text):
-    """Return a 12-digit utr found in ocr text, or None. Works for gpay/phonepe/paytm/fampay/bhim/etc."""
-    r = extract_utr_scored(text)
-    return r[1] if r else None
-
-
 async def _ocr_space(data: bytes, engine: str) -> str:
     form = aiohttp.FormData()
     form.add_field("apikey", get_s("ocr_key") or "helloworld")
@@ -1613,9 +1639,9 @@ async def _ocr_space(data: bytes, engine: str) -> str:
     form.add_field("scale", "true")
     form.add_field("detectOrientation", "true")
     form.add_field("file", data, filename="shot.jpg", content_type="image/jpeg")
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as sess:
-        async with sess.post("https://api.ocr.space/parse/image", data=form) as r:
-            j = await r.json(content_type=None)
+    async with http().post("https://api.ocr.space/parse/image", data=form,
+                           timeout=aiohttp.ClientTimeout(total=25)) as r:
+        j = await r.json(content_type=None)
     if j.get("IsErroredOnProcessing"):
         raise RuntimeError(str(j.get("ErrorMessage"))[:150])
     return "\n".join(p.get("ParsedText", "") for p in j.get("ParsedResults") or [])
@@ -1633,9 +1659,9 @@ async def _gemini_utr(data: bytes):
         {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(data).decode()}}]}],
         "generationConfig": {"temperature": 0, "maxOutputTokens": 40}}
     url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent"
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as sess:
-        async with sess.post(url, json=body, headers={"x-goog-api-key": key}) as r:
-            j = await r.json(content_type=None)
+    async with http().post(url, json=body, headers={"x-goog-api-key": key},
+                           timeout=aiohttp.ClientTimeout(total=25)) as r:
+        j = await r.json(content_type=None)
     txt = "".join(p.get("text", "") for p in (j["candidates"][0]["content"].get("parts") or []))
     mm = re.search(r"(?<!\d)\d{12}(?!\d)", re.sub(r"(?<=\d)[ \-](?=\d)", "", txt))
     return mm.group(0) if mm else None
@@ -2163,6 +2189,7 @@ def _restore_db(path: str):
     finally:
         chk.close()
     init_db()                   # purane backup me naye columns/tables ho to add kar de
+    _S.clear()                  # settings cache refresh
 
 
 def BK_KB():
@@ -2271,7 +2298,10 @@ async def auto_backup():
                 await send_backup(ch, note)
             else:                                   # channel nahi -> purana tarika (owners)
                 for oid in OWNER_IDS:
-                    await send_backup(oid, note)
+                    try:
+                        await send_backup(oid, note)
+                    except Exception as e:
+                        log.warning("auto backup fail %s: %s", oid, e)
         except Exception as e:
             log.warning("auto backup error: %s", e)
 
@@ -2282,7 +2312,7 @@ DAY_FMT = "%d %b %Y, %I:%M %p"
 
 
 def ist(ts, fmt=DAY_FMT):
-    """format a unix time in IST (UTC+5:30), 12-hour AM/PM, whatever the server timezone is."""
+    """format a unix time in IST (UTC+5:30), whatever the server timezone is."""
     return time.strftime(fmt, time.gmtime(float(ts) + 19800))
 
 
@@ -2469,7 +2499,7 @@ async def x_export(c: CallbackQuery):
         s, n = spent.get(u["id"], (0, 0))
         name = str(u["name"] or "").replace('"', '""')
         lines.append(f"{u['id']},\"{name}\",{u['username'] or ''},{u['balance']},{u['refs']},"
-                     f"{ist(u['joined'] or 0, '%Y-%m-%d')},{n},{s}")
+                     f"{time.strftime('%Y-%m-%d', time.localtime(u['joined'] or 0))},{n},{s}")
     await c.message.answer_document(BufferedInputFile("\n".join(lines).encode(), "users.csv"))
     await c.answer()
 
@@ -3335,8 +3365,7 @@ async def x_ma(c: CallbackQuery):
             await c.message.delete()
         except Exception:
             pass
-        if c.message:
-            ex("DELETE FROM mp_cards WHERE chat_id=? AND message_id=?", (c.message.chat.id, c.message.message_id))
+        ex("DELETE FROM mp_cards WHERE chat_id=? AND message_id=?", (c.message.chat.id, c.message.message_id))
         return await c.answer(sc("already handled by another admin"), show_alert=True)
     mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
     if c.message:                                # so a swipe-reply on this card reaches the user
@@ -3566,7 +3595,7 @@ async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
     if val == "0":
         set_s(key, "")
         await state.clear()
-        return await show(m, "✅ channel removed.", back_for(key))
+        return await show(m, "✅ log channel removed.", back_for(key))
     fchat = getattr(getattr(m, "forward_origin", None), "chat", None)
     if fchat:
         target = fchat.id
@@ -3579,10 +3608,12 @@ async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
                              "or forward a post from the channel:")
     label = {"log_manual": "manual", "log_auto": "auto", "log_stars": "stars",
              "backup_channel": "backup"}.get(key, "payment")
-    note = ("backups will be uploaded here." if key == "backup_channel"
-            else f"{label} payments will be logged here.")
     try:
-        tm = await bot.send_message(target, sc(f"✅ <b>{'backup' if key == 'backup_channel' else 'log'} channel connected</b>\n{note}"))
+        if key == "backup_channel":
+            tm = await bot.send_message(target, sc("✅ <b>backup channel connected</b>\n"
+                                                   f"database backup will be uploaded here every {BACKUP_CHANNEL_HOURS} hours."))
+        else:
+            tm = await bot.send_message(target, sc(f"✅ <b>log channel connected</b>\n{label} payments will be logged here."))
     except Exception as e:
         return await show(m, "❌ could not post in that channel. add the bot as <b>admin</b> there "
                              f"(with post permission) and try again.\n<code>{esc(str(e))[:150]}</code>")
@@ -3842,6 +3873,7 @@ async def janitor():
 
 
 async def cleanup_once():
+    """Sirf dead cheezein hataata hai. Purchases / users / paid payments / reports safe rehte hain."""
     now = time.time()
     # 1) purane approved/rejected admin cards (jinme ab koi button nahi)
     for r in q("""SELECT c.chat_id, c.message_id FROM mp_cards c
@@ -3862,6 +3894,20 @@ async def cleanup_once():
        (now - 7 * 86400,))
     # 4) use ho chuke / expire invite links
     ex("DELETE FROM invites WHERE (used!=0 AND ts<?) OR ts<?", (now - 86400, now - INVITE_TTL - 3600))
+    # 5) jin products ka ab koi wajood nahi unka bacha hua media / purani queue entries
+    ex("DELETE FROM media WHERE product_id NOT IN (SELECT id FROM products)")
+    ex("DELETE FROM del_queue WHERE at<?", (now - 3600,))          # janitor miss kar de to bhi safai
+    # 6) memory me jama purana kachra (running kaam ko nahi chhuta)
+    for k in [k for k, t in _pdn_last.items() if now - t > 3600]:
+        _pdn_last.pop(k, None)
+    for k in [k for k, t in _warned.items() if now - t > 7200]:
+        _warned.pop(k, None)
+    # 7) db ko halka + fast rakho
+    try:
+        db.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        db.execute("PRAGMA optimize")
+    except sqlite3.Error:
+        pass
 
 
 async def cleanup_loop():
@@ -3896,7 +3942,11 @@ async def main():
         log.warning("set_my_commands fail: %s", e)
     await bot.delete_webhook(drop_pending_updates=True)
     log.info("bot started")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot)
+    finally:
+        if _http is not None and not _http.closed:
+            await _http.close()
 
 
 if __name__ == "__main__":
