@@ -950,6 +950,18 @@ async def send_group_invite(chat_id, p):
                                f"<code>{esc(e)[:200]}</code>")
 
 
+async def send_direct_access(uid, p):
+    """'purchased' / 'get private channel link again' par: product ke naam ka button -> seedha private channel
+    (join-request nahi, user pehle se andar ho tab bhi). Link sirf is user ke liye; koi aur join kare to remove."""
+    link = await direct_link(uid, p)
+    if not link:                                       # link ban nahi paya -> purana tarika + error handling
+        return await send_group_invite(uid, p)
+    desc = (p["group_desc"] or "").strip()
+    body = esc(desc) if desc else "tap the button below to open your private channel. this button works <b>only for you</b>."
+    rows = [[B(p["name"], url=link, style="success")]] + group_buttons(p)
+    await say(uid, "🔐 <b>private channel access</b>\n\n" + body, kb(*rows), protect=True, keep=True)
+
+
 async def deliver(chat_id, pid):
     p = prod(pid)
     await say(chat_id, f"✅ <b>{esc(p['name'])}</b> — your product is below 👇", protect=prot())
@@ -1222,12 +1234,11 @@ async def purchases_view(ev):
     btns = []
     for r in rows:
         name = f"{r['name']}" + (f" (x{r['n']})" if r["n"] > 1 else "")
-        if r["id"] in links:        # name = seedha private group/channel, 📥 = baaki options
-            btns.append([B(name, url=links[r["id"]], style="success"), B("📥", f"mp:{r['id']}", "primary")])
+        if r["id"] in links:        # poora naam, ek button = seedha private group/channel
+            btns.append([B(name, url=links[r["id"]], style="success")])
         else:
             btns.append([B(name, f"mp:{r['id']}", "success")])
-    await show(ev, "🛒 <b>my purchases</b>\n\ntap a product name to open its private channel directly 👇\n"
-                   "📥 = more options / get link again\n\n"
+    await show(ev, "🛒 <b>my purchases</b>\n\ntap a product name to open its private channel directly 👇\n\n"
                    "⚠️ <i>these buttons are made only for you - if anyone else joins through them, "
                    "they are removed automatically.</i>", kb(*btns))
 
@@ -1350,7 +1361,7 @@ async def c_owned(c: CallbackQuery):
         return await c.answer(sc("⏳ please wait a few seconds"))
     _link_last[uid] = now
     await c.answer(sc("🔐 sending your private channel link..."))
-    await send_group_invite(uid, p)                     # purana unused link revoke + naya 1-time link
+    await send_direct_access(uid, p)                    # product-name button -> seedha channel
 
 
 @user.callback_query(F.data.startswith("pv:"))
@@ -1617,7 +1628,7 @@ async def c_mg(c: CallbackQuery):
     _link_last[c.from_user.id] = now
     await c.answer()
     if p and p["group_id"]:
-        await send_group_invite(c.from_user.id, p)      # naya one-time link, sirf isi user ke liye
+        await send_direct_access(c.from_user.id, p)     # product-name button -> seedha channel
     else:
         await deliver(c.message.chat.id, pid)
 
@@ -2226,9 +2237,6 @@ async def on_member_update(ev: ChatMemberUpdated):
         await bot.ban_chat_member(row["chat_id"], uid)
         await bot.unban_chat_member(row["chat_id"], uid, only_if_banned=True)     # remove, par future me buy kar sake
         log.warning("direct link of %s used by %s -> removed", row["user_id"], uid)
-        for oid in OWNER_IDS:
-            await say(oid, f"🚫 private link of buyer <code>{row['user_id']}</code> was used by "
-                           f"<code>{uid}</code> (product #{row['product_id']}) - removed from the channel.")
     except Exception as e:
         log.warning("member update error: %s", e)
 
