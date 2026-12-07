@@ -12,7 +12,9 @@ keep_alive()
 import asyncio
 import base64
 import datetime
+import difflib
 import html
+import io
 import json
 import logging
 import math
@@ -86,8 +88,11 @@ DEFAULTS = {
     "proof_link": "",                              # "Proof Dekho" button ka link (channel / post)
     "qr_support": "1",                             # support button under payment page (1 = on)
     "protect": "1",                                # no save / no forward for delivered content (1 = on)
-    "referral_bonus": "10",
-    "preview_ttl": "600",                          # preview 10 min baad delete
+    "referral_bonus": "5",                         # refer & earn: har friend par Rs 5
+    "preview_ttl": "300",                          # preview 5 min (300 sec) baad delete
+    "proof_channel": "",                           # proof channel id: approve hone par purchase proof yahan auto post hota hai
+    "proof_auto": "1",                             # approve card par "auto post in proof channel" ka default (1 = on)
+    "react_emojis": "👍 🔥 ❤️",                      # product page ke 3 reaction emoji (max 3, space se alag)
 }
 # ================================================================
 
@@ -166,7 +171,8 @@ def init_db():
           kind TEXT, product_id INTEGER, coupon_id INTEGER, amount REAL, utr TEXT, photo TEXT,
           status TEXT, chat_id INTEGER, ts INTEGER, reviewer INTEGER)""")
     for col, ddl in (("log_chat", "INTEGER"), ("log_msg", "INTEGER"), ("via", "TEXT DEFAULT 'typed'"),
-                     ("slot", "INTEGER DEFAULT 1"), ("shot_sent", "INTEGER DEFAULT 0")):
+                     ("slot", "INTEGER DEFAULT 1"), ("shot_sent", "INTEGER DEFAULT 0"),
+                     ("proof_post", "INTEGER"), ("proof_done", "INTEGER DEFAULT 0")):
         try:
             ex(f"ALTER TABLE manual_payments ADD COLUMN {col} {ddl}")      # upgrade old db
         except sqlite3.OperationalError:
@@ -180,6 +186,8 @@ def init_db():
           user_id INTEGER, admin_id INTEGER, kind TEXT, text TEXT, file_id TEXT, shot INTEGER DEFAULT 0,
           delivered INTEGER DEFAULT 1, ts INTEGER)""")
     ex("CREATE INDEX IF NOT EXISTS i_adm_rep_mp ON admin_replies(mp_id)")
+    ex("""CREATE TABLE IF NOT EXISTS prod_reacts(product_id INTEGER, user_id INTEGER, idx INTEGER,
+          PRIMARY KEY(product_id, user_id))""")
     ex("CREATE TABLE IF NOT EXISTS mp_cards(chat_id INTEGER, message_id INTEGER, mp_id INTEGER, "
        "PRIMARY KEY(chat_id, message_id))")
     ex("CREATE TABLE IF NOT EXISTS ui_msgs(chat_id INTEGER, message_id INTEGER, exp REAL, "
@@ -204,9 +212,14 @@ def init_db():
         except sqlite3.Error:
             pass
 
+    if not q("SELECT 1 FROM settings WHERE k='mig_v2'", one=True):
+        for k, old, new in (("referral_bonus", "10", "5"), ("preview_ttl", "600", "300")):
+            row = q("SELECT v FROM settings WHERE k=?", (k,), one=True)
+            if row and row["v"] == old:
+                set_s(k, new)
+        set_s("mig_v2", "1")
 
 _S = {}                                          # settings cache (DB hit sirf pehli baar)
-
 
 def get_s(k):
     if k in _S:
@@ -984,6 +997,287 @@ async def fulfil(uid, chat_id, pid, price, method, cid=0, ref=None) -> bool:
     return True
 
 
+# ---------------------------- proof channel (auto post + privacy blur) ----------------------------
+def mask_uid(uid) -> str:
+    """74069***71 : shuru ke digits + 3 cross + last 2"""
+    t = str(uid)
+    return t[:-5] + "***" + t[-2:] if len(t) >= 6 else "***" + t[-2:]
+
+
+def mask_utr(u) -> str:
+    u = str(u or "")
+    h = len(u) // 2
+    return u[:h] + "•" * (len(u) - h)
+
+
+_P_MONTH = re.compile(r"^(jan(uary)?|feb(ruary)?|mar(ch)?|apr(il)?|may|june?|july?|aug(ust)?|sep(t(ember)?)?|"
+                      r"oct(ober)?|nov(ember)?|dec(ember)?)$", re.I)
+_P_TIME = re.compile(r"^\d{1,2}[:.]\d{2}([:.]\d{2})?(am|pm)?$", re.I)
+_P_AMPM = re.compile(r"^(am|pm|a\.m|p\.m)$", re.I)
+_P_NUMDATE = re.compile(r"^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$")
+_P_DAY = re.compile(r"^\d{1,2}(st|nd|rd|th)?$", re.I)
+_P_YEAR = re.compile(r"^(19|20)\d{2}$")
+_P_CUR = ("₹", "rs", "inr")
+
+
+def _pclean(t):
+    return t.strip(" ,;:|()[]{}\"'•·")
+
+
+def proof_reveals(words, upis, amount, utr):
+    """words: [{t,x,y,w,h,ln}] -> [(x,y,w,h,frac)] jo hissa saaf rahega.
+    Sirf: shop ki UPI id, payment amount, date/time, UTR ke pehle aadhe digits. Baaki sab blur hoga."""
+    out = []
+    if not words:
+        return out
+    hs = sorted(w["h"] for w in words)
+    med = hs[len(hs) // 2] or 1
+    lines = {}
+    for w in words:
+        lines.setdefault(w["ln"], []).append(w)
+    try:
+        amt = float(amount)
+    except Exception:
+        amt = None
+
+    def _dt_line(tk):
+        return any(_P_MONTH.match(t.rstrip(".")) or _P_NUMDATE.match(t) or _P_AMPM.match(t) or
+                   (_P_TIME.match(t) and t[-2:].lower() in ("am", "pm")) for t in tk)
+    date_y = None                                   # amount (bina ₹ ke) hamesha date/time line ke upar hota hai
+    for ws in lines.values():
+        if _dt_line([_pclean(w["t"]) for w in ws]):
+            y = min(w["y"] for w in ws)
+            date_y = y if date_y is None else min(date_y, y)
+    for ws in lines.values():
+        ws.sort(key=lambda w: w["x"])
+        toks = [_pclean(w["t"]) for w in ws]
+        n_ = len(ws)
+        full = [False] * n_
+        part = {}                                   # idx -> frac (UTR)
+        # 1) shop ki UPI id (1-3 tukdo me bante ho sakte hain)
+        for i in range(n_):
+            for n in (1, 2, 3):
+                if i + n > n_:
+                    break
+                j = "".join(toks[i:i + n]).lower().strip(".")
+                if "@" not in j:
+                    continue
+                if any(difflib.SequenceMatcher(None, j, u.lower()).ratio() >= 0.85 and
+                       (n == 1 or all(t.lower().strip(".") in u.lower() for t in toks[i:i + n]))
+                       for u in upis if u):
+                    for k in range(i, i + n):
+                        full[k] = True
+                    break
+        # 2) UTR = 12 digit (1-3 tukdo): pehle 6 digit saaf, baaki blur
+        for i in range(n_):
+            for n in (1, 2, 3):
+                if i + n > n_ or not all(re.fullmatch(r"\d+", toks[k] or "x") for k in range(i, i + n)):
+                    continue
+                if len("".join(toks[i:i + n])) != 12:
+                    continue
+                cum = 0
+                for k in range(i, i + n):
+                    d = len(toks[k])
+                    if cum + d <= 6:
+                        part[k] = 1.0
+                    elif cum < 6:
+                        fr = (6 - cum - 0.6) / d
+                        if fr > 0:
+                            part[k] = fr
+                    cum += d
+        # 3) amount
+        for i in range(n_):
+            raw = toks[i].lower()
+            num = raw
+            for c in _P_CUR:
+                num = num.replace(c, "")
+            num = num.replace(",", "").replace("/-", "").strip(" .")
+            has_cur = any(c in raw for c in _P_CUR) or (i > 0 and toks[i - 1].lower().strip(".") in _P_CUR)
+            big = ws[i]["h"] >= 1.5 * med
+            try:
+                v = float(num)
+            except ValueError:
+                v = None
+            below = date_y is not None and ws[i]["y"] > date_y - 2        # date line ke neeche = amount nahi
+            if amt is not None and v is not None and abs(v - amt) < 0.001 and (has_cur or (big and not below)):
+                full[i] = True
+                if i > 0 and toks[i - 1].lower().strip(".") in _P_CUR:
+                    full[i - 1] = True
+            elif amt is not None and amt == int(amt) and ws[i]["h"] >= 2 * med and not below:
+                dg = re.sub(r"\D", "", toks[i])      # "₹1" ko OCR ne "71%" / "21" padh liya ho
+                if dg and dg.endswith(str(int(amt))) and len(dg) <= len(str(int(amt))) + 1:
+                    full[i] = True
+        # 4) date / time (sirf us line me jisme month / AM-PM / numeric date ho - phone ki status-bar ghadi nahi)
+        has_dt = any(_P_MONTH.match(t.rstrip(".")) or _P_NUMDATE.match(t) or _P_AMPM.match(t) or
+                     (_P_TIME.match(t) and t[-2:].lower() in ("am", "pm")) for t in toks)
+        if has_dt:
+            for i, t in enumerate(toks):
+                t2 = t.rstrip(".")
+                if _P_TIME.match(t) or _P_AMPM.match(t) or _P_NUMDATE.match(t) or _P_MONTH.match(t2):
+                    full[i] = True
+                if _P_MONTH.match(t2):
+                    if i > 0 and _P_DAY.match(toks[i - 1]):
+                        full[i - 1] = True
+                    if i + 1 < n_ and (_P_YEAR.match(toks[i + 1]) or _P_DAY.match(toks[i + 1])):
+                        full[i + 1] = True
+                        if _P_DAY.match(toks[i + 1]) and i + 2 < n_ and _P_YEAR.match(toks[i + 2]):
+                            full[i + 2] = True
+        for i, w in enumerate(ws):
+            if full[i]:
+                out.append((w["x"], w["y"], w["w"], w["h"], 1.0))
+            elif i in part:
+                out.append((w["x"], w["y"], w["w"], w["h"], part[i]))
+    return out
+
+
+def _local_word_passes(data: bytes):
+    """tesseract (agar server par ho) se kai tarah ke passes: [[words], ...]"""
+    import pytesseract
+    from PIL import Image, ImageOps
+    base = Image.open(io.BytesIO(data)).convert("RGB")
+    jobs = [(base, 1.0, 6), (base, 1.0, 11)]
+    g = ImageOps.autocontrast(ImageOps.grayscale(base))
+    jobs.append((g.resize((base.width * 2, base.height * 2), Image.LANCZOS), 2.0, 6))
+    inv = ImageOps.invert(g)                                  # dark-mode screenshots (safed text, kaali zameen)
+    jobs.append((inv, 1.0, 11))
+    jobs.append((inv.resize((int(base.width * 1.5), int(base.height * 1.5)), Image.LANCZOS), 1.5, 6))
+    passes = []
+    for im, sc_, psm in jobs:
+        d = pytesseract.image_to_data(im, config=f"--psm {psm}", output_type=pytesseract.Output.DICT)
+        ws = []
+        for i in range(len(d["text"])):
+            t = (d["text"][i] or "").strip()
+            try:
+                conf = float(d["conf"][i])
+            except Exception:
+                conf = -1
+            if not t or conf < 0:
+                continue
+            ws.append({"t": t, "x": d["left"][i] / sc_, "y": d["top"][i] / sc_, "w": d["width"][i] / sc_,
+                       "h": d["height"][i] / sc_, "ln": (d["block_num"][i], d["par_num"][i], d["line_num"][i])})
+        passes.append(ws)
+    return passes
+
+
+async def _ocr_space_words(data: bytes):
+    """ocr.space overlay: har word ke box. (scale nahi lagate taaki coordinates image ke hi rahen)"""
+    form = aiohttp.FormData()
+    form.add_field("apikey", get_s("ocr_key") or "helloworld")
+    form.add_field("language", "eng")
+    form.add_field("OCREngine", "2")
+    form.add_field("isOverlayRequired", "true")
+    form.add_field("file", data, filename="shot.jpg", content_type="image/jpeg")
+    async with http().post("https://api.ocr.space/parse/image", data=form,
+                           timeout=aiohttp.ClientTimeout(total=30)) as r:
+        j = await r.json(content_type=None)
+    if j.get("IsErroredOnProcessing"):
+        raise RuntimeError(str(j.get("ErrorMessage"))[:150])
+    ws = []
+    for pr in j.get("ParsedResults") or []:
+        for li, line in enumerate(((pr.get("TextOverlay") or {}).get("Lines")) or []):
+            for wd in line.get("Words") or []:
+                ws.append({"t": wd.get("WordText", ""), "x": wd["Left"], "y": wd["Top"], "w": wd["Width"],
+                           "h": wd["Height"], "ln": li})
+    return [ws]
+
+
+def _render_blur(data: bytes, reveals) -> bytes:
+    """Poori image mosaic + gaussian blur; sirf reveals wale hisse original (saaf) wapas."""
+    from PIL import Image, ImageFilter
+    im = Image.open(io.BytesIO(data)).convert("RGB")
+    W, H = im.size
+    blk = max(8, W // 40)
+    small = im.resize((max(1, W // blk), max(1, H // blk)), Image.BILINEAR)
+    out = small.resize((W, H), Image.NEAREST).filter(ImageFilter.GaussianBlur(max(4, W // 80)))
+    for x, y, w, h, frac in reveals:
+        x0 = max(0, int(x) - 3)
+        y0 = max(0, int(y) - 2)
+        x1 = min(W, int(x + w * frac) + 3)
+        y1 = min(H, int(y + h) + 2)
+        if x1 > x0 and y1 > y0:
+            out.paste(im.crop((x0, y0, x1, y1)), (x0, y0))
+    buf = io.BytesIO()
+    out.save(buf, "JPEG", quality=88)
+    return buf.getvalue()
+
+
+async def proof_image(raw: bytes, upis, amount, utr):
+    """Privacy-safe proof screenshot (jpeg bytes) ya None (agar text safely detect na ho paye)."""
+    data = _shrink(raw)
+    reveals = []
+    try:
+        for ws in await asyncio.to_thread(_local_word_passes, data):
+            reveals += proof_reveals(ws, upis, amount, utr)
+    except Exception as e:                           # tesseract nahi hai / fail
+        log.info("proof local ocr: %s", e)
+    if not reveals:
+        try:
+            for ws in await _ocr_space_words(data):
+                reveals += proof_reveals(ws, upis, amount, utr)
+        except Exception as e:
+            log.warning("proof ocr.space fail: %s", e)
+    if not reveals:
+        return None
+    return await asyncio.to_thread(_render_blur, data, reveals)
+
+
+def proof_flag(mp) -> bool:
+    v = mp["proof_post"]
+    return (get_s("proof_auto") == "1") if v is None else bool(v)
+
+
+def mp_kb(mp):
+    rows = [[B("✅ approve", f"x_ma:{mp['id']}:1", "success"), B("❌ reject", f"x_ma:{mp['id']}:0", "danger")]]
+    if mp["kind"] != "wallet":
+        rows.append([B(f"📣 auto post in proof channel: {'✅' if proof_flag(mp) else '❌'}",
+                       f"x_mpp:{mp['id']}", "primary")])
+    return kb(*rows)
+
+
+async def post_proof(mid) -> str:
+    """Approved purchase ka proof (masked id + blurred screenshot) proof channel me. Admin ko dikhane layak status deta hai."""
+    mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
+    if not mp or mp["status"] != "approved" or mp["kind"] == "wallet":
+        return ""
+    ch = log_target("proof_channel")
+    if ch is None:
+        return "⚠️ proof channel is not set (admin panel → settings → proof channel)"
+    if mp["proof_done"]:
+        return "📣 already posted in proof channel"
+    p = prod(mp["product_id"])
+    upi = slot_cfg(mp["slot"] or 1)["upi"]
+    cap = (f"✅ <b>verified purchase</b>\n\n🛍 {esc(p['name'] if p else 'product')}\n💰 {inr(mp['amount'])}\n"
+           f"🆔 user: <code>{mask_uid(mp['user_id'])}</code>\n🔢 utr: <code>{mask_utr(mp['utr'])}</code>\n"
+           + (f"🏦 paid to: <code>{esc(upi)}</code>\n" if upi else "")
+           + f"🕒 {ist(mp['ts'], '%d %b %Y, %I:%M %p')}")
+    img = None
+    try:
+        buf = await bot.download(mp["photo"])
+        upis = [u for u in (get_s("manual_upi"), get_s("manual_upi2"), upi) if u]
+        img = await proof_image(buf.read(), upis, mp["amount"], mp["utr"])
+    except Exception as e:
+        log.warning("proof image fail #%s: %s", mid, e)
+    try:
+        if img:
+            await bot.send_photo(ch, BufferedInputFile(img, "proof.jpg"), caption=sc(cap))
+        else:
+            await bot.send_message(ch, sc(cap))
+    except Exception as e:
+        log.warning("proof post fail #%s: %s", mid, e)
+        return f"⚠️ could not post in proof channel: {str(e)[:100]} (bot must be admin there)"
+    ex("UPDATE manual_payments SET proof_done=1 WHERE id=?", (mid,))
+    return "📣 posted in proof channel" + ("" if img else " (text only - screenshot could not be blurred safely)")
+
+
+async def _proof_notify(mid, chat_id):
+    try:
+        st = await post_proof(mid)
+        if st:
+            await say(chat_id, st)
+    except Exception as e:
+        log.warning("proof notify fail: %s", e)
+
+
 # ---------------------------- manual payment ----------------------------
 def mp_caption(mp, status_line="") -> str:
     u = q("SELECT name FROM users WHERE id=?", (mp["user_id"],), one=True)
@@ -1005,7 +1299,7 @@ def mp_caption(mp, status_line="") -> str:
 async def send_mp_card(chat_id, mp):
     markup = None
     if mp["status"] == "pending":
-        markup = kb([B("✅ approve", f"x_ma:{mp['id']}:1", "success"), B("❌ reject", f"x_ma:{mp['id']}:0", "danger")])
+        markup = mp_kb(mp)
     try:
         msg = await bot.send_photo(chat_id, mp["photo"], caption=sc(mp_caption(mp)), reply_markup=markup)
         ex("INSERT OR REPLACE INTO mp_cards(chat_id,message_id,mp_id) VALUES(?,?,?)",
@@ -1319,28 +1613,73 @@ async def c_products(c: CallbackQuery):
     await c.answer()
 
 
+def react_emojis() -> list:
+    return (get_s("react_emojis") or "").split()[:3] or ["👍", "🔥", "❤️"]
+
+
+def prod_kb(uid, p):
+    """[ 👍 n | 🔥 n | ❤️ n ]   [ 👥 N purchased | buy now / purchased ]   [ preview | proof dekho ]   [ back ]"""
+    pid = p["id"]
+    cnt = {r["idx"]: r["n"] for r in q("SELECT idx, COUNT(*) n FROM prod_reacts WHERE product_id=? GROUP BY idx", (pid,))}
+    mine = q("SELECT idx FROM prod_reacts WHERE product_id=? AND user_id=?", (pid, uid), one=True)
+    rows = [[B(f"{e} {cnt.get(i, 0)}", f"rx:{pid}:{i}", "success" if mine and mine["idx"] == i else "primary")
+             for i, e in enumerate(react_emojis())]]
+    n = q("SELECT COUNT(DISTINCT user_id) n FROM purchases WHERE product_id=?", (pid,), one=True)["n"]
+    buy = (B("✅ purchased", f"own:{pid}", "success") if owned(uid, pid)
+           else B("🛒 buy now", f"buy:{pid}:0", "success"))
+    rows.append([B(f"👥 {n} purchased", f"cnt:{pid}", "primary"), buy])
+    row3 = []
+    if q("SELECT 1 FROM media WHERE product_id=? AND role='preview' AND kind IN ('photo','video')", (pid,), one=True):
+        row3.append(B("🖼 preview", f"pv:{pid}", "primary"))
+    if get_s("proof_link"):
+        row3.append(B("🧾 proof dekho", url=get_s("proof_link"), style="danger"))
+    if row3:
+        rows.append(row3)
+    rows.append([B("🔙 back", "products")])
+    return kb(*rows)
+
+
 @user.callback_query(F.data.startswith("prod:"))
 async def c_prod(c: CallbackQuery):
     p = prod(int(c.data.split(":")[1]))
     if not p or not p["active"]:
         return await c.answer(sc("not available"), show_alert=True)
-    # layout:  [ preview (left, blue) | buy now / purchased (right, green) ]
-    #          [ proof dekho (red) ]
-    #          [ back (neutral) ]            -> har button ka alag rang
-    row = []
-    if q("SELECT 1 FROM media WHERE product_id=? AND role='preview' AND kind IN ('photo','video')",
-         (p["id"],), one=True):
-        row.append(B("🖼 preview", f"pv:{p['id']}", "primary"))
-    if owned(c.from_user.id, p["id"]):
-        row.append(B("✅ purchased", f"own:{p['id']}", "success"))
-    else:
-        row.append(B("🛒 buy now", f"buy:{p['id']}:0", "success"))
-    rows = [row]
-    if get_s("proof_link"):
-        rows.append([B("🧾 proof dekho", url=get_s("proof_link"), style="danger")])
-    rows.append([B("🔙 back", "products")])
-    await show(c, product_text(p), kb(*rows))
+    await show(c, product_text(p), prod_kb(c.from_user.id, p))
     await c.answer()
+
+
+_rx_last = {}
+
+
+@user.callback_query(F.data.startswith("rx:"))
+async def c_react(c: CallbackQuery):
+    _, pid, idx = c.data.split(":")
+    pid, idx = int(pid), int(idx)
+    p = prod(pid)
+    if not p or not p["active"] or idx >= len(react_emojis()):
+        return await c.answer()
+    uid = c.from_user.id
+    now = time.time()
+    if now - _rx_last.get(uid, 0) < 1:
+        return await c.answer()
+    _rx_last[uid] = now
+    cur = q("SELECT idx FROM prod_reacts WHERE product_id=? AND user_id=?", (pid, uid), one=True)
+    if cur and cur["idx"] == idx:                       # dobara dabane par reaction hat jata hai
+        ex("DELETE FROM prod_reacts WHERE product_id=? AND user_id=?", (pid, uid))
+    else:
+        ex("INSERT OR REPLACE INTO prod_reacts(product_id,user_id,idx) VALUES(?,?,?)", (pid, uid, idx))
+    try:
+        await c.message.edit_reply_markup(reply_markup=prod_kb(uid, p))
+    except Exception as e:
+        log.info("react edit: %s", e)
+    await c.answer()
+
+
+@user.callback_query(F.data.startswith("cnt:"))
+async def c_count(c: CallbackQuery):
+    pid = int(c.data.split(":")[1])
+    n = q("SELECT COUNT(DISTINCT user_id) n FROM purchases WHERE product_id=?", (pid,), one=True)["n"]
+    await c.answer(sc(f"{n} people have purchased this"), show_alert=False)
 
 
 _link_last = {}
@@ -2453,10 +2792,46 @@ def _make_backup() -> str:
     return path
 
 
+_CRED_KEYS = (("ocr_key", "OCR key"), ("gemini_key", "Gemini API key"),
+              ("referral_bonus", "Refer & Earn (Rs)"), ("preview_ttl", "Preview auto-delete (sec)"))
+
+
+def _cred_show(k, v):
+    return mask(v) if k in ("ocr_key", "gemini_key") else (v or "not set")
+
+
+def creds_snapshot() -> dict:
+    return {k: get_s(k) for k, _ in _CRED_KEYS}
+
+
+def creds_summary() -> str:
+    """Backup caption: abhi ki values. Pichhle backup ke baad koi credential add / badla ho to 'added' / 'updated' likha aata hai."""
+    try:
+        old = json.loads(get_s("bk_last") or "{}")
+    except Exception:
+        old = {}
+    lines = []
+    for k, label in _CRED_KEYS:
+        v = get_s(k)
+        now = _cred_show(k, v)
+        if old and k in old and old[k] != v:
+            if not old[k]:
+                lines.append(f"➕ {sc(label)}: {now}  ({sc('added')})")
+            else:
+                lines.append(f"🔄 {sc(label)}: {now}  ({sc('updated')}, {sc('was')}: {_cred_show(k, old[k])})")
+        elif not v and k in ("ocr_key", "gemini_key"):
+            lines.append(f"⚠️ {sc(label)}: {sc('not set')}")
+        else:
+            lines.append(f"✅ {sc(label)}: {now}")
+    return "\n".join(lines)
+
+
 async def send_backup(chat_id, note="💾 backup"):
     path = await asyncio.to_thread(_make_backup)
     try:
-        await bot.send_document(chat_id, FSInputFile(path), caption=sc(note), parse_mode=None)
+        cap = sc(note) + "\n\n" + sc("🔑 settings in this backup") + "\n" + creds_summary()
+        await bot.send_document(chat_id, FSInputFile(path), caption=cap[:1024], parse_mode=None)
+        set_s("bk_last", json.dumps(creds_snapshot()))      # agle backup me 'updated' isi se dikhega
     finally:
         try:
             os.remove(path)
@@ -3644,6 +4019,23 @@ async def x_mv(c: CallbackQuery):
     await c.answer()
 
 
+@adm.callback_query(F.data.startswith("x_mpp:"))
+async def x_mpp(c: CallbackQuery):
+    mid = int(c.data.split(":")[1])
+    mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
+    if not mp or mp["status"] != "pending":
+        return await c.answer(sc("already handled"), show_alert=True)
+    if log_target("proof_channel") is None and not proof_flag(mp):
+        return await c.answer(sc("set the proof channel first: admin panel > settings > proof channel"), show_alert=True)
+    ex("UPDATE manual_payments SET proof_post=? WHERE id=?", (0 if proof_flag(mp) else 1, mid))
+    mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
+    try:
+        await c.message.edit_reply_markup(reply_markup=mp_kb(mp))
+    except Exception as e:
+        log.warning("proof toggle edit: %s", e)
+    await c.answer(sc("will auto post in proof channel" if proof_flag(mp) else "will NOT post in proof channel"))
+
+
 @adm.callback_query(F.data.startswith("x_ma:"))
 async def x_ma(c: CallbackQuery):
     _, mid, okf = c.data.split(":")
@@ -3684,6 +4076,8 @@ async def x_ma(c: CallbackQuery):
         else:
             await fulfil(mp["user_id"], mp["chat_id"], mp["product_id"], mp["amount"], "manual",
                          mp["coupon_id"], ref=f"manual-{mid}")
+            if proof_flag(mp):                       # auto post in proof channel (masked id + blurred screenshot)
+                bg(_proof_notify(mid, c.message.chat.id))
     else:
         sr = support_btn_row()
         txt = (f"❌ <b>payment #{mid} rejected</b>\n\n"
@@ -3811,6 +4205,8 @@ async def settings_view(ev):
             f"proof link: <code>{esc(get_s('proof_link') or 'not set')}</code>\n"
             f"referral bonus: <code>{get_s('referral_bonus')}</code> ₹\n"
             f"preview auto-delete: <code>{get_s('preview_ttl')}</code> sec\n"
+            f"proof channel: <code>{esc(get_s('proof_channel') or 'not set')}</code> • auto post: {tick(get_s('proof_auto'))}\n"
+            f"reaction emojis: {esc(get_s('react_emojis'))}\n"
             f"support button under payment page: {tick(get_s('qr_support'))}\n"
             f"no save / no forward on content: {tick(get_s('protect'))}")
     await show(ev, text, kb(
@@ -3818,6 +4214,9 @@ async def settings_view(ev):
         [B("🧾 proof link", "x_set:proof_link", "primary")],
         [B("🎁 referral bonus", "x_set:referral_bonus", "primary")],
         [B("🖼 preview delete time", "x_set:preview_ttl", "primary")],
+        [B("📣 proof channel", "x_set:proof_channel", "primary"),
+         B(f"🤖 auto post: {tick(get_s('proof_auto'))}", "x_tog:proof_auto", "success")],
+        [B("😀 reaction emojis", "x_set:react_emojis", "primary")],
         [B(f"🆘 support under qr: {tick(get_s('qr_support'))}", "x_tog:qr_support", "success")],
         [B(f"🔒 protect content: {tick(get_s('protect'))}", "x_tog:protect", "success")],
         [B("🔙 admin menu", "x_menu", "danger")]))
@@ -3836,7 +4235,8 @@ async def x_settings(c: CallbackQuery):
 
 
 TOGGLES = {"pay_mode": ("auto", "manual"), "qr_support": ("1", "0"), "protect": ("1", "0"),
-           "auto_utr": ("1", "0"), "utr_help": ("1", "0"), "stars_on": ("1", "0")}
+           "auto_utr": ("1", "0"), "utr_help": ("1", "0"), "stars_on": ("1", "0"),
+           "proof_auto": ("1", "0")}
 
 
 @adm.callback_query(F.data.startswith("x_tog:"))
@@ -3872,12 +4272,14 @@ SET_HINT = {
     "gemini_key": "Google Gemini API key (free at aistudio.google.com/apikey) - backup screenshot reader. send 0 to remove",
     "log_manual": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "log_auto": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
+    "proof_channel": "proof channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
+    "react_emojis": "send up to 3 emojis separated by space, e.g.  👍 🔥 ❤️",
     "log_stars": "channel id (-100...) or @username for STARS payment logs, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "utr_help_text": "text shown when user taps 'What is UTR?' - or send a https:// link to open it instead. send 0 for default",
 }
 PAY_KEYS = {"manual_upi2", "manual_name2", "manual_qr2", "base_url", "api_key", "status_path", "manual_upi", "manual_name", "manual_qr",
             "manual_desc", "ocr_key", "gemini_key", "utr_help_text", "auto_utr", "utr_help", "log_manual", "log_auto"}
-LOG_KEYS = ("log_manual", "log_auto", "log_stars", "backup_channel")
+LOG_KEYS = ("log_manual", "log_auto", "log_stars", "backup_channel", "proof_channel")
 
 
 async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
@@ -3896,13 +4298,16 @@ async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
         return await show(m, "❌ send a channel id like <code>-1001234567890</code>, an @username, "
                              "or forward a post from the channel:")
     label = {"log_manual": "manual", "log_auto": "auto", "log_stars": "stars",
-             "backup_channel": "backup"}.get(key, "payment")
+             "backup_channel": "backup", "proof_channel": "proof"}.get(key, "payment")
     try:
         if key == "backup_channel":
             tm = await bot.send_message(target, sc("✅ <b>backup channel connected</b>\n"
                                                    f"database backup will be uploaded here every {BACKUP_CHANNEL_HOURS} hours."))
         else:
-            tm = await bot.send_message(target, sc(f"✅ <b>log channel connected</b>\n{label} payments will be logged here."))
+            tm = await bot.send_message(target, sc(
+                "✅ <b>proof channel connected</b>\napproved purchases will be posted here (privacy-safe)."
+                if key == "proof_channel" else
+                f"✅ <b>log channel connected</b>\n{label} payments will be logged here."))
     except Exception as e:
         return await show(m, "❌ could not post in that channel. add the bot as <b>admin</b> there "
                              f"(with post permission) and try again.\n<code>{esc(str(e))[:150]}</code>")
@@ -3961,6 +4366,13 @@ async def got_setting(m: Message, state: FSMContext):
         set_s(key, "")
         await state.clear()
         return await show(m, f"✅ {key} removed.", back_for(key))
+    if key == "react_emojis":
+        toks = [t for t in val.split() if not re.fullmatch(r"[A-Za-z0-9]+", t) and len(t) <= 12][:3]
+        if not toks:
+            return await show(m, "❌ send 1 to 3 emojis separated by space, e.g. 👍 🔥 ❤️")
+        set_s(key, " ".join(toks))
+        await state.clear()
+        return await show(m, f"✅ reaction emojis saved: {' '.join(toks)}", back_for(key))
     if key in ("referral_bonus", "preview_ttl"):
         try:
             assert float(val) >= 0
