@@ -34,7 +34,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import (
-    BotCommand, BufferedInputFile, CallbackQuery, FSInputFile, ChatAdministratorRights, ChatJoinRequest, InlineKeyboardButton,
+    BotCommand, BufferedInputFile, CallbackQuery, FSInputFile, ChatAdministratorRights, ChatJoinRequest, ChatMemberUpdated, InlineKeyboardButton,
     InlineKeyboardMarkup, KeyboardButton, KeyboardButtonRequestChat, LabeledPrice, Message, PreCheckoutQuery, ReplyKeyboardMarkup,
 )
 
@@ -57,6 +57,8 @@ MENU_TTL_MIN = 30                # menu / button messages itne minute (last use 
 ORDER_EXPIRY_MIN = 10            # UPI order expiry (minutes)
 POLL_EVERY = 5                   # payment status check interval (seconds)
 INVITE_TTL = 86400               # private-group invite link validity (seconds)
+DIRECT_TTL = 2400                # my purchases ke seedhe (no join-request) links ki validity (40 min)
+DIRECT_REUSE = 900               # itni der tak (15 min) wahi link dobara dikhao, naya na banao
 
 DEFAULTS = {
     "base_url": "https://minorupi.onrender.com",
@@ -164,7 +166,7 @@ def init_db():
           kind TEXT, product_id INTEGER, coupon_id INTEGER, amount REAL, utr TEXT, photo TEXT,
           status TEXT, chat_id INTEGER, ts INTEGER, reviewer INTEGER)""")
     for col, ddl in (("log_chat", "INTEGER"), ("log_msg", "INTEGER"), ("via", "TEXT DEFAULT 'typed'"),
-                     ("slot", "INTEGER DEFAULT 1")):
+                     ("slot", "INTEGER DEFAULT 1"), ("shot_sent", "INTEGER DEFAULT 0")):
         try:
             ex(f"ALTER TABLE manual_payments ADD COLUMN {col} {ddl}")      # upgrade old db
         except sqlite3.OperationalError:
@@ -174,10 +176,16 @@ def init_db():
     ex("CREATE TABLE IF NOT EXISTS del_queue(chat_id INTEGER, message_id INTEGER, at REAL)")
     ex("""CREATE TABLE IF NOT EXISTS stars_payments(charge_id TEXT PRIMARY KEY, user_id INTEGER,
           product_id INTEGER, coupon_id INTEGER, stars INTEGER, price REAL, ts INTEGER)""")
+    ex("""CREATE TABLE IF NOT EXISTS admin_replies(id INTEGER PRIMARY KEY AUTOINCREMENT, mp_id INTEGER,
+          user_id INTEGER, admin_id INTEGER, kind TEXT, text TEXT, file_id TEXT, shot INTEGER DEFAULT 0,
+          delivered INTEGER DEFAULT 1, ts INTEGER)""")
+    ex("CREATE INDEX IF NOT EXISTS i_adm_rep_mp ON admin_replies(mp_id)")
     ex("CREATE TABLE IF NOT EXISTS mp_cards(chat_id INTEGER, message_id INTEGER, mp_id INTEGER, "
        "PRIMARY KEY(chat_id, message_id))")
     ex("CREATE TABLE IF NOT EXISTS ui_msgs(chat_id INTEGER, message_id INTEGER, exp REAL, "
        "PRIMARY KEY(chat_id, message_id))")
+    ex("""CREATE TABLE IF NOT EXISTS direct_links(link TEXT PRIMARY KEY, user_id INTEGER, product_id INTEGER,
+          chat_id INTEGER, used INTEGER DEFAULT 0, ts INTEGER)""")
     ex("""CREATE TABLE IF NOT EXISTS invites(link TEXT PRIMARY KEY, user_id INTEGER, product_id INTEGER,
           chat_id INTEGER, used INTEGER DEFAULT 0, ts INTEGER)""")
     for idx in ("CREATE INDEX IF NOT EXISTS i_pur_user ON purchases(user_id, product_id)",
@@ -578,6 +586,7 @@ async def log_manual_new(mid):
     m = await log_send("log_manual", mp_log_caption(mp, "pending"), photo=mp["photo"])
     if m:
         ex("UPDATE manual_payments SET log_chat=?, log_msg=? WHERE id=?", (m.chat.id, m.message_id, mid))
+        ex("INSERT OR IGNORE INTO mp_cards(chat_id,message_id,mp_id) VALUES(?,?,?)", (m.chat.id, m.message_id, mid))
 
 
 async def log_manual_update(mid, status, by):
@@ -1178,14 +1187,49 @@ async def m_products(m: Message, state: FSMContext):
     await products_view(m)
 
 
+async def direct_link(uid, p):
+    """Buyer ke liye seedha link (join-request nahi): member_limit=1 + expiry.
+    Agar koi aur is link se join kare to on_member_update use turant remove kar deta hai."""
+    now = int(time.time())
+    row = q("SELECT link FROM direct_links WHERE user_id=? AND product_id=? AND used=0 AND ts>? "
+            "ORDER BY ts DESC LIMIT 1", (uid, p["id"], now - DIRECT_REUSE), one=True)
+    if row:
+        return row["link"]
+    try:
+        ex("DELETE FROM direct_links WHERE ts<?", (now - 86400,))
+        l = await bot.create_chat_invite_link(p["group_id"], name=f"buyer {uid}"[:32],
+                                              member_limit=1, expire_date=now + DIRECT_TTL)
+    except Exception as e:
+        log.warning("direct link fail (product %s): %s", p["id"], e)
+        return None
+    ex("INSERT OR REPLACE INTO direct_links(link,user_id,product_id,chat_id,used,ts) VALUES(?,?,?,?,0,?)",
+       (l.invite_link, uid, p["id"], p["group_id"], now))
+    return l.invite_link
+
+
 async def purchases_view(ev):
-    rows = q("""SELECT p.id, p.name, COUNT(*) n, MAX(pu.ts) ts FROM purchases pu
+    uid = ev.from_user.id
+    rows = q("""SELECT p.id, p.name, p.group_id, COUNT(*) n, MAX(pu.ts) ts FROM purchases pu
                 JOIN products p ON p.id=pu.product_id WHERE pu.user_id=?
-                GROUP BY p.id ORDER BY ts DESC""", (ev.from_user.id,))
+                GROUP BY p.id ORDER BY ts DESC""", (uid,))
     if not rows:
         return await show(ev, "🛒 <b>my purchases</b>\n\nyou have not bought anything yet.")
-    btns = [[B(f"{r['name']}" + (f" (x{r['n']})" if r["n"] > 1 else ""), f"mp:{r['id']}", "success")] for r in rows]
-    await show(ev, "🛒 <b>my purchases</b>\n\nyour previously bought products 👇", kb(*btns))
+    links = {}
+    grp = [r for r in rows if r["group_id"]][:25]
+    if grp:
+        res = await asyncio.gather(*(direct_link(uid, r) for r in grp), return_exceptions=True)
+        links = {r["id"]: l for r, l in zip(grp, res) if isinstance(l, str)}
+    btns = []
+    for r in rows:
+        name = f"{r['name']}" + (f" (x{r['n']})" if r["n"] > 1 else "")
+        if r["id"] in links:        # name = seedha private group/channel, 📥 = baaki options
+            btns.append([B(name, url=links[r["id"]], style="success"), B("📥", f"mp:{r['id']}", "primary")])
+        else:
+            btns.append([B(name, f"mp:{r['id']}", "success")])
+    await show(ev, "🛒 <b>my purchases</b>\n\ntap a product name to open its private channel directly 👇\n"
+                   "📥 = more options / get link again\n\n"
+                   "⚠️ <i>these buttons are made only for you - if anyone else joins through them, "
+                   "they are removed automatically.</i>", kb(*btns))
 
 
 @user.message(F.text == T["buys"])
@@ -2157,6 +2201,38 @@ async def on_join_request(req: ChatJoinRequest):
         log.warning("join request error: %s", e)
 
 
+@user.chat_member()
+async def on_member_update(ev: ChatMemberUpdated):
+    """Seedhe (my purchases) link se koi join kare: buyer ho to link band, doosra ho to turant remove."""
+    try:
+        link = ev.invite_link.invite_link if ev.invite_link else ""
+        if not link:
+            return
+        row = q("SELECT * FROM direct_links WHERE link=?", (link,), one=True)
+        if not row:
+            return                                   # hamara direct link nahi
+        if ev.new_chat_member.status not in ("member", "restricted"):
+            return
+        if ev.old_chat_member.status in ("member", "administrator", "creator", "restricted"):
+            return
+        uid = ev.new_chat_member.user.id
+        ex("UPDATE direct_links SET used=1 WHERE link=?", (link,))
+        try:
+            await bot.revoke_chat_invite_link(row["chat_id"], link)
+        except Exception:
+            pass
+        if uid == row["user_id"] or is_admin(uid) or owned(uid, row["product_id"]):
+            return                                   # asli buyer (ya doosra buyer / admin) -> ok
+        await bot.ban_chat_member(row["chat_id"], uid)
+        await bot.unban_chat_member(row["chat_id"], uid, only_if_banned=True)     # remove, par future me buy kar sake
+        log.warning("direct link of %s used by %s -> removed", row["user_id"], uid)
+        for oid in OWNER_IDS:
+            await say(oid, f"🚫 private link of buyer <code>{row['user_id']}</code> was used by "
+                           f"<code>{uid}</code> (product #{row['product_id']}) - removed from the channel.")
+    except Exception as e:
+        log.warning("member update error: %s", e)
+
+
 # ====================================================================
 #                              ADMIN SIDE
 # ====================================================================
@@ -2248,22 +2324,76 @@ SUPPORT_NOTE = ("💬 <b>अपनी बात आप support में कह 
                 "you can share your concern with support using the button below. 👇")
 
 
+_bk_task = None
+_bk_last = 0.0
+
+
+def schedule_backup():
+    """Admin reply jaise important data badalne ke baad ~2 min me backup bhej do (redeploy me data na jaye).
+    Backup channel set ho to har 5 min me max 1, warna owners ko 30 min me max 1."""
+    global _bk_task
+    if _bk_task and not _bk_task.done():
+        return
+
+    async def _run():
+        global _bk_last
+        await asyncio.sleep(120)
+        ch = log_target("backup_channel")
+        gap = 300 if ch is not None else 1800
+        if time.time() - _bk_last < gap:
+            return
+        _bk_last = time.time()
+        try:
+            note = f"🕒 backup after admin reply • {ist(time.time())}"
+            if ch is not None:
+                await send_backup(ch, note)
+            else:
+                for oid in OWNER_IDS:
+                    await send_backup(oid, note)
+        except Exception as e:
+            log.warning("quick backup fail: %s", e)
+    _bk_task = asyncio.create_task(_run())
+
+
 @adm.message(F.reply_to_message, card_reply_filter)
 async def admin_reply_to_user(m: Message):
-    """Admin swipe-replies to a manual payment card -> text goes straight to that user (+ support button)."""
+    """Admin payment card / screenshot par swipe-reply kare (pending, approved ya rejected - kabhi bhi) ->
+    message user ko jata hai. Us payment ka screenshot user ko pehli reply ke saath ek baar jata hai.
+    Har reply database me save hoti hai (backup me jati hai)."""
     row = await _card_row(m)
     mp = q("SELECT * FROM manual_payments WHERE id=?", (row["mp_id"],), one=True) if row else None
     if not mp:
         return
-    if mp["status"] == "pending":
-        return await m.answer(sc("⚠️ first press ✅ approve or ❌ reject on this card, "
-                                 "then reply to it to send a message to the user."))
     uid = mp["user_id"]
     sr = support_btn_row("primary")
     markup = kb(sr) if sr else None
     head = sc(f"📩 <b>message from admin</b> • payment #{mp['id']}")
     note = sc(SUPPORT_NOTE)
+    kind = "text" if m.text else "media"
+    file_id = ""
+    if m.photo:
+        file_id = m.photo[-1].file_id
+        kind = "photo"
+    else:
+        for att in ("voice", "video", "document", "audio", "animation", "video_note", "sticker"):
+            obj = getattr(m, att, None)
+            if obj:
+                file_id = getattr(obj, "file_id", "") or ""
+                kind = att
+                break
+    body = m.text or m.caption or ""
+    shot_now = 0
+    delivered = 1
     try:
+        if not mp["shot_sent"] and mp["photo"]:          # payment screenshot sirf ek baar user ko
+            try:
+                st = {"approved": "✅ approved", "rejected": "❌ rejected"}.get(mp["status"], "⏳ pending")
+                await bot.send_photo(uid, mp["photo"], caption=sc(
+                    f"🧾 <b>your payment screenshot</b> • payment #{mp['id']}\n"
+                    f"💰 {inr(mp['amount'])} • 🔢 utr: <code>{esc(mp['utr'])}</code>\n{st}"))
+                shot_now = 1
+            except Exception as e:
+                log.warning("shot to user fail %s: %s", uid, e)
         if m.text:
             await bot.send_message(uid, f"{head}\n\n{esc(m.text[:3000])}\n\n{note}", reply_markup=markup)
         else:                                   # photo / voice / file etc: copy it, then the support note
@@ -2271,8 +2401,16 @@ async def admin_reply_to_user(m: Message):
             await bot.send_message(uid, f"{head}\n\n{note}", reply_markup=markup)
     except Exception as e:
         log.warning("admin reply fail %s: %s", uid, e)
-        return await m.answer(sc("❌ could not deliver (the user may have blocked the bot)."))
-    await m.answer(sc(f"✅ sent to user {uid} (payment #{mp['id']})"))
+        delivered = 0
+    if shot_now:
+        ex("UPDATE manual_payments SET shot_sent=1 WHERE id=?", (mp["id"],))
+    ex("INSERT INTO admin_replies(mp_id,user_id,admin_id,kind,text,file_id,shot,delivered,ts) VALUES(?,?,?,?,?,?,?,?,?)",
+       (mp["id"], uid, m.from_user.id, kind, body[:3000], file_id, shot_now, delivered, int(time.time())))
+    schedule_backup()
+    if not delivered:
+        return await m.answer(sc("❌ could not deliver (the user may have blocked the bot). reply is saved."))
+    extra = " + screenshot" if shot_now else ""
+    await m.answer(sc(f"✅ sent to user {uid} (payment #{mp['id']}){extra}"))
 
 
 @adm.message(Command("linkgroup"))
@@ -3525,8 +3663,7 @@ async def x_ma(c: CallbackQuery):
         ex("DELETE FROM mp_cards WHERE chat_id=? AND message_id=?", (r["chat_id"], r["message_id"]))
     bg(log_manual_update(mid, st, c.from_user.full_name))
     line = ("✅ approved" if ok else "❌ rejected") + f" by {esc(c.from_user.full_name)}"
-    if not ok:
-        line += "\n↩️ swipe-reply (reply) to this card to send the reason to the user"
+    line += "\n↩️ swipe-reply (reply) to this card anytime to send a message to the user"
     try:
         await c.message.edit_caption(caption=sc(mp_caption(mp, line)), reply_markup=None)
     except Exception as e:
@@ -4101,7 +4238,7 @@ async def main():
     await bot.delete_webhook(drop_pending_updates=True)
     log.info("bot started")
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
     finally:
         if _http is not None and not _http.closed:
             await _http.close()
