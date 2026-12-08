@@ -1042,7 +1042,7 @@ axis yes hdfc sbi icici kotak union canara pnb idfc federal indusind airtel indi
 _P_MASKED = re.compile(r"^[*xX\u2022\u00b7]{3,}[\w@.\-]*$")       # app ne khud mask kiya: ******6964@ptyes, XXXX2202
 
 
-def proof_covers(words, upis, amount, utr):
+def proof_covers(words, upis, amount, utr, names=()):
     """words: [{t,x,y,w,h,ln}] -> ([(x,y,w,h)], anchors).
     Marker SIRF private values par: naam, id/number, doosre UPI, UTR ka baaki aadha hissa, status-bar etc.
     Saaf rehta hai: label words (Ref No, Transaction ID, UTR...), amount, date/time, shop ki UPI id, UTR ke pehle 6 digit.
@@ -1077,10 +1077,25 @@ def proof_covers(words, upis, amount, utr):
                 if any(difflib.SequenceMatcher(None, j, u.lower()).ratio() >= 0.85 and
                        (n == 1 or all(t.lower().strip(".") in u.lower() for t in toks[i:i + n]))
                        for u in upis if u):
+                    tot = sum(len(toks[k]) for k in range(i, i + n))
+                    vis, cum = max(1, tot // 2), 0              # UPI id: sirf pehla aadha hissa saaf
                     for k in range(i, i + n):
-                        keep[k] = True
+                        d = len(toks[k])
+                        if cum + d <= vis:
+                            part[k] = 1.0
+                        elif cum < vis:
+                            part[k] = max(0.05, (vis - cum - 0.4) / d)
+                        cum += d
                     anchors += 1
                     break
+        # 1b) payee ka naam (settings wala): har word ka pehla aadha hissa saaf, baaki marker
+        nwords_ = [x.lower() for nm in names for x in re.findall(r"[A-Za-z]{3,}", nm or "")]
+        if nwords_:
+            for i in range(n_):
+                t_ = re.sub(r"[^A-Za-z]", "", toks[i])
+                if len(t_) >= 3 and i not in part and (t_.lower() in nwords_ or
+                                                       difflib.get_close_matches(t_.lower(), nwords_, 1, 0.8)):
+                    part[i] = max(0.05, (max(1, len(t_) // 2) - 0.4) / len(toks[i]))
         # 2) 12 digit UTR / Ref No (1-3 tukdo): pehle 6 digit saaf, baaki marker
         for i in range(n_):
             for n in (1, 2, 3):
@@ -1118,6 +1133,8 @@ def proof_covers(words, upis, amount, utr):
             if ok_amt:
                 keep[i] = True
                 anchors += 1
+            elif "@" not in toks[i] and re.search(r"\d", toks[i]) and (ws[i]["h"] >= 1.7 * med or "₹" in toks[i]):
+                keep[i] = True                          # bada (display size) number / ₹ wala = amount: kabhi marker nahi
         # 4) date / time (sirf us line me jisme month / AM-PM / numeric date ho)
         has_dt = any(_P_MONTH.match(t.rstrip(".")) or _P_NUMDATE.match(t) or _P_AMPM.match(t) or
                      (_P_TIME.match(t) and t[-2:].lower() in ("am", "pm")) for t in toks)
@@ -1136,15 +1153,14 @@ def proof_covers(words, upis, amount, utr):
         # 5) label words + app ke apne masked values saaf; baaki sab par marker
         for i, w in enumerate(ws):
             t = toks[i]
+            if i in part:                                # UTR / UPI / naam: pehla aadha hissa saaf, baaki marker
+                if part[i] < 1.0:
+                    covers.append((w["x"] + w["w"] * part[i], w["y"], w["w"] * (1 - part[i]), w["h"], True))
+                continue
             low = re.sub(r"[^a-z']", "", t.lower())
-            if keep[i] or _P_MASKED.match(t) or (low and low == re.sub(r"[^a-z']", "", t.lower()) and
-                                                 not re.search(r"\d", t) and
+            if keep[i] or _P_MASKED.match(t) or (low and not re.search(r"\d", t) and
                                                  (low in _SAFE_WORDS or
                                                   (len(low) >= 5 and difflib.get_close_matches(low, _SAFE_WORDS, 1, 0.82)))):
-                continue
-            if i in part:
-                if part[i] < 1.0:                        # UTR: sirf baaki aadha hissa
-                    covers.append((w["x"] + w["w"] * part[i], w["y"], w["w"] * (1 - part[i]), w["h"], True))
                 continue
             if not re.search(r"[A-Za-z0-9@]", t):        # akela symbol / bullet: chhod do
                 continue
@@ -1255,7 +1271,7 @@ def _vote_covers(per_pass):
     return out
 
 
-async def proof_image(raw: bytes, upis, amount, utr):
+async def proof_image(raw: bytes, upis, amount, utr, names=()):
     """Privacy-safe proof screenshot (jpeg bytes) ya None (agar text safely detect na ho paye)."""
     data = _shrink(raw)
     per_pass, anchors, nwords = [], 0, 0
@@ -1263,7 +1279,7 @@ async def proof_image(raw: bytes, upis, amount, utr):
     def _collect(passes):
         nonlocal anchors, nwords
         for ws in passes:
-            c, a_ = proof_covers(ws, upis, amount, utr)
+            c, a_ = proof_covers(ws, upis, amount, utr, names)
             per_pass.append(c)
             anchors = max(anchors, a_)
             nwords = max(nwords, len(ws))
@@ -1297,38 +1313,75 @@ def mp_kb(mp):
     return kb(*rows)
 
 
+def proof_targets():
+    """Saare proof channels (setting me comma se alag). Purani single value bhi chalti hai."""
+    out = []
+    for tok in re.split(r"[,\s]+", (get_s("proof_channel") or "").strip()):
+        if not tok:
+            continue
+        t = int(tok) if re.fullmatch(r"-?\d+", tok) else tok
+        if t not in out:
+            out.append(t)
+    return out
+
+
+def _plain_len(h) -> int:
+    return len(re.sub(r"<[^>]+>", "", h or ""))
+
+
 async def post_proof(mid) -> str:
-    """Approved purchase ka proof (masked id + blurred screenshot) proof channel me. Admin ko dikhane layak status deta hai."""
+    """Approved purchase ka proof (masked id + marked screenshot + footer) SAARE proof channels me."""
     mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
     if not mp or mp["status"] != "approved" or mp["kind"] == "wallet":
         return ""
-    ch = log_target("proof_channel")
-    if ch is None:
-        return "⚠️ proof channel is not set (admin panel → settings → proof channel)"
+    chans = proof_targets()
+    if not chans:
+        return "⚠️ proof channel is not set (admin panel → settings → proof channels)"
     if mp["proof_done"]:
         return "📣 already posted in proof channel"
     p = prod(mp["product_id"])
-    upi = slot_cfg(mp["slot"] or 1)["upi"]
-    cap = (f"✅ <b>verified purchase</b>\n\n🛍 {esc(p['name'] if p else 'product')}\n💰 {inr(mp['amount'])}\n"
-           f"🆔 user: <code>{mask_uid(mp['user_id'])}</code>\n🔢 utr: <code>{mask_utr(mp['utr'])}</code>\n"
-           + f"🕒 {ist(mp['ts'], '%d %b %Y, %I:%M %p')}")
+    sc_ = slot_cfg(mp["slot"] or 1)
+    cap = sc(f"✅ <b>verified purchase</b>\n\n🛍 {esc(p['name'] if p else 'product')}\n💰 {inr(mp['amount'])}\n"
+             f"🆔 user: <code>{mask_uid(mp['user_id'])}</code>\n🔢 utr: <code>{mask_utr(mp['utr'])}</code>\n"
+             f"🕒 {ist(mp['ts'], '%d %b %Y, %I:%M %p')}")
+    footer = (get_s("proof_footer") or "").strip()
+    cap_f = cap + (f"\n\n{footer}" if footer and _plain_len(cap) + 2 + _plain_len(footer) <= 1000 else "")
     img = None
     try:
         buf = await bot.download(mp["photo"])
-        upis = [u for u in (get_s("manual_upi"), get_s("manual_upi2"), upi) if u]
-        img = await proof_image(buf.read(), upis, mp["amount"], mp["utr"])
+        upis = [u for u in (get_s("manual_upi"), get_s("manual_upi2"), sc_["upi"]) if u]
+        names = [n for n in (get_s("manual_name"), get_s("manual_name2"), sc_["name"]) if n]
+        img = await proof_image(buf.read(), upis, mp["amount"], mp["utr"], names)
     except Exception as e:
         log.warning("proof image fail #%s: %s", mid, e)
-    try:
-        if img:
-            await bot.send_photo(ch, BufferedInputFile(img, "proof.jpg"), caption=sc(cap))
-        else:
-            await bot.send_message(ch, sc(cap))
-    except Exception as e:
-        log.warning("proof post fail #%s: %s", mid, e)
-        return f"⚠️ could not post in proof channel: {str(e)[:100]} (bot must be admin there)"
+    ok, bad, ref = 0, [], None
+    for ch in chans:
+        for caption in ((cap_f, cap) if cap_f != cap else (cap,)):      # footer ka html galat ho to bina footer
+            try:
+                if img:
+                    msg = await bot.send_photo(ch, ref or BufferedInputFile(img, "proof.jpg"), caption=caption)
+                    if ref is None and getattr(msg, "photo", None):
+                        ref = msg.photo[-1].file_id                       # dobara upload nahi
+                else:
+                    await bot.send_message(ch, caption)
+                ok += 1
+                break
+            except Exception as e:
+                err = str(e)
+                if caption is cap_f and cap_f != cap and "parse" in err.lower():
+                    continue
+                log.warning("proof post fail #%s -> %s: %s", mid, ch, e)
+                bad.append(f"{ch}: {err[:60]}")
+                break
+    if not ok:
+        return f"⚠️ could not post in proof channel: {bad[0] if bad else '?'} (bot must be admin there)"
     ex("UPDATE manual_payments SET proof_done=1 WHERE id=?", (mid,))
-    return "📣 posted in proof channel" + ("" if img else " (text only - screenshot could not be blurred safely)")
+    st = "📣 posted in proof channel" if len(chans) == 1 else f"📣 posted in {ok}/{len(chans)} proof channels"
+    if not img:
+        st += " (text only - screenshot could not be marked safely)"
+    if bad:
+        st += "\n⚠️ failed: " + "; ".join(bad)
+    return st
 
 
 async def _proof_notify(mid, chat_id):
@@ -2307,47 +2360,83 @@ async def detect_utr(file_id: str):
         log.warning("shot prep fail: %s", e)
         var = {}
     var["orig"] = data
-    plan = [("orig", "2"), ("enh", "2"), ("gemini", ""), ("alt", "2"), ("top", "2"),
-            ("orig", "1"), ("enh", "1"), ("bw", "2"), ("local", "enh"), ("local", "alt")]
     pool, t0, ocr_fail = {}, time.time(), 0       # pool: utr -> votes (bina label wale)
     diag = {"ok": 0, "empty": 0, "misread": 0, "multiple": 0, "none": 0}
     errs = []
-    for name, eng in plan:
-        if time.time() - t0 > 80:
-            break
-        text = None
+
+    async def one(name, eng):
+        """-> ('utr', v) pakka | ('text', t) | None (skip / fail)"""
+        nonlocal ocr_fail
         try:
             if name == "gemini":
                 u = await _gemini_utr(var.get("enh") or data)
                 if get_s("gemini_key").strip():      # key hi nahi to gemini chala hi nahi
                     diag["ok"] += 1
-                if u:
-                    return u, None
-                continue
+                return ("utr", u) if u else None
             if name == "local":
                 if not var.get(eng):
-                    continue
-                text = await asyncio.to_thread(_local_ocr, var[eng])
-            else:
-                if name not in var or ocr_fail >= 3:
-                    continue
-                text = await _ocr_space(var[name], eng)
+                    return None
+                return ("text", await asyncio.to_thread(_local_ocr, var[eng]))
+            if name not in var or ocr_fail >= 3:
+                return None
+            return ("text", await _ocr_space(var[name], eng))
         except ImportError:
-            continue
+            return None
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             if name not in ("local", "gemini"):    # gemini/local ki galti se ocr.space band na ho
                 ocr_fail += 1
             errs.append(f"{name}/{eng}: {str(e)[:120]}")
             log.warning("ocr %s/%s fail: %s", name, eng, e)
-            continue
+            return None
+
+    def take(res):
+        """ek ocr nateeja process karo; pakka UTR mile to wahi return."""
+        if not res:
+            return None
+        kind, val = res
+        if kind == "utr":
+            return val
         diag["ok"] += 1
-        r = extract_utr_scored(text)
+        r = extract_utr_scored(val)
         if r and r[0] >= 3:                       # label ke saath mila -> pakka
-            return r[1], None
+            return r[1]
         if r:
             pool[r[1]] = pool.get(r[1], 0) + 1
         else:
-            diag[_text_hint(text)] += 1
+            diag[_text_hint(val)] += 1
+        return None
+
+    async def stage(items):
+        """items ek saath chalte hain; pehla pakka UTR milte hi baaki cancel (tez)."""
+        pending = {asyncio.create_task(one(n, e)) for n, e in items}
+        try:
+            while pending:
+                done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                for t in done:
+                    try:
+                        res = t.result()
+                    except Exception:
+                        res = None
+                    u = take(res)
+                    if u:
+                        return u
+        finally:
+            for t in pending:
+                t.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        return None
+    for items in ((("local", "enh"), ("orig", "2"), ("gemini", "")),
+                  (("enh", "2"), ("alt", "2")),
+                  (("top", "2"), ("orig", "1")),
+                  (("enh", "1"), ("bw", "2"), ("local", "alt"))):
+        if time.time() - t0 > 70:
+            break
+        u = await stage(items)
+        if u:
+            return u, None
     if len(pool) == 1:                            # bina label, par sirf ek hi 12-digit number mila
         return next(iter(pool)), None
     reason = None
@@ -2390,9 +2479,25 @@ async def submit_manual(m: Message, state: FSMContext, d: dict, utr: str, via: s
             pass
     bg(log_manual_new(mid))
     sr = support_row()
-    await say(m.chat.id, f"✅ <b>submitted!</b>\n\n🔢 utr: <code>{esc(utr)}</code>\n"
-                         f"your payment #{mid} is waiting for admin approval. "
-                         "you will get a message as soon as it is approved.", kb(sr) if sr else None)
+    if d["kind"] == "wallet":
+        nxt_en, nxt_hi = ("your wallet balance will be added after admin approval.",
+                          "एडमिन के अप्रूव करने के बाद आपके वॉलेट में बैलेंस जुड़ जाएगा।")
+    else:
+        pr_ = prod(d["pid"])
+        if pr_ and pr_["group_id"]:
+            nxt_en, nxt_hi = ("after admin approves, you will get your private channel link.",
+                              "एडमिन के अप्रूव करने के बाद आपको प्राइवेट चैनल का लिंक मिल जाएगा।")
+        else:
+            nxt_en, nxt_hi = ("after admin approves, your purchase will be delivered to you.",
+                              "एडमिन के अप्रूव करने के बाद आपका प्रोडक्ट आपको मिल जाएगा।")
+    if via == "auto":
+        head = ("✅ <b>your utr is verified and sent to admin</b>\n"
+                "✅ <b>आपका UTR वेरिफाई हो गया है और एडमिन को भेज दिया गया है</b>")
+    else:
+        head = ("✅ <b>your utr is received and sent to admin</b>\n"
+                "✅ <b>आपका UTR मिल गया है और एडमिन को भेज दिया गया है</b>")
+    await say(m.chat.id, f"{head}\n\n🔢 utr: <code>{esc(utr)}</code> • payment #{mid}\n\n"
+                         f"⏳ {nxt_en}\n⏳ {nxt_hi}", kb(sr) if sr else None)
     mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
     for a in all_admin_ids():
         if has(a, "payments"):
@@ -2412,6 +2517,40 @@ def utr_fail_markup():
 
 
 _shot_busy = set()
+_WAIT_STEPS = (("reading your screenshot...", "स्क्रीनशॉट पढ़ा जा रहा है..."),
+               ("finding the utr / ref no...", "UTR / Ref No ढूँढा जा रहा है..."),
+               ("checking the details...", "डिटेल्स चेक हो रही हैं..."),
+               ("almost done...", "बस थोड़ा और..."))
+
+
+def _wait_text(sec: int, i: int) -> str:
+    n = 10
+    pos = i % (n + 3)
+    bar = "".join("▰" if 0 <= (k - (pos - 3)) < 3 else "▱" for k in range(n))     # chalta hua block
+    en, hi = _WAIT_STEPS[min(len(_WAIT_STEPS) - 1, sec // 6)]
+    return (f"{'🔍' if i % 2 == 0 else '🔎'} <b>verifying your utr / transaction id</b>\n"
+            f"<b>आपका UTR / ट्रांजैक्शन ID वेरिफाई हो रहा है</b>\n\n"
+            f"{bar}  ⏱ {sec}s\n\n"
+            f"⏳ {en}\n⏳ {hi}\n\n"
+            "this can take up to a minute - please don't close the chat.\n"
+            "1 मिनट तक लग सकता है - कृपया चैट बंद न करें।")
+
+
+async def _animate_wait(msg):
+    """'verifying' message ko chalta hua (progress bar + seconds) rakho, taaki user ko lage bot kaam kar raha hai."""
+    t0, i = time.time(), 0
+    try:
+        while True:
+            await asyncio.sleep(1.5)
+            i += 1
+            try:
+                await msg.edit_text(sc(_wait_text(int(time.time() - t0), i)))
+            except Exception as e:
+                ra = getattr(e, "retry_after", None)
+                if ra:
+                    await asyncio.sleep(min(ra, 5))
+    except asyncio.CancelledError:
+        pass
 
 
 async def process_shot(m: Message, state: FSMContext):
@@ -2440,8 +2579,14 @@ async def _process_shot(m: Message, state: FSMContext):
         await state.set_state(US.utr)
         return await say(m.chat.id, "📸 screenshot received.\n\nnow send the <b>12-digit utr / transaction id</b> (numbers only):",
                          utr_fail_markup())
-    wait = await say(m.chat.id, "🔍 verifying utr / transaction id from your screenshot...")
-    utr, fail_reason = await detect_utr(photo)
+    wait = await say(m.chat.id, _wait_text(0, 0))
+    anim = asyncio.create_task(_animate_wait(wait)) if wait else None
+    try:
+        utr, fail_reason = await detect_utr(photo)
+    finally:
+        if anim:
+            anim.cancel()
+            await asyncio.gather(anim, return_exceptions=True)
 
     async def reply(text, markup=None):
         try:
@@ -2463,7 +2608,7 @@ async def _process_shot(m: Message, state: FSMContext):
                            "if this is a mistake, send the correct 12-digit utr or contact support.", utr_fail_markup())
     try:
         if wait:
-            await wait.edit_text(sc(f"✅ utr verified: <code>{esc(utr)}</code>"))
+            await wait.edit_text(sc(f"✅ utr verified: <code>{esc(utr)}</code>\n✅ UTR वेरिफाई हो गया"))
     except Exception:
         pass
     await submit_manual(m, state, d, utr, "auto")
@@ -4087,8 +4232,8 @@ async def x_mpp(c: CallbackQuery):
     mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
     if not mp or mp["status"] != "pending":
         return await c.answer(sc("already handled"), show_alert=True)
-    if log_target("proof_channel") is None and not proof_flag(mp):
-        return await c.answer(sc("set the proof channel first: admin panel > settings > proof channel"), show_alert=True)
+    if not proof_targets() and not proof_flag(mp):
+        return await c.answer(sc("set the proof channel first: admin panel > settings > proof channels"), show_alert=True)
     ex("UPDATE manual_payments SET proof_post=? WHERE id=?", (0 if proof_flag(mp) else 1, mid))
     mp = q("SELECT * FROM manual_payments WHERE id=?", (mid,), one=True)
     try:
@@ -4267,7 +4412,8 @@ async def settings_view(ev):
             f"proof link: <code>{esc(get_s('proof_link') or 'not set')}</code>\n"
             f"referral bonus: <code>{get_s('referral_bonus')}</code> ₹\n"
             f"preview auto-delete: <code>{get_s('preview_ttl')}</code> sec\n"
-            f"proof channel: <code>{esc(get_s('proof_channel') or 'not set')}</code> • auto post: {tick(get_s('proof_auto'))}\n"
+            f"proof channels: <code>{len(proof_targets()) or 'not set'}</code> • auto post: {tick(get_s('proof_auto'))}\n"
+            f"proof footer: <code>{'set' if (get_s('proof_footer') or '').strip() else 'not set'}</code>\n"
             f"reaction emojis: {esc(get_s('react_emojis'))}\n"
             f"support button under payment page: {tick(get_s('qr_support'))}\n"
             f"no save / no forward on content: {tick(get_s('protect'))}")
@@ -4276,12 +4422,39 @@ async def settings_view(ev):
         [B("🧾 proof link", "x_set:proof_link", "primary")],
         [B("🎁 referral bonus", "x_set:referral_bonus", "primary")],
         [B("🖼 preview delete time", "x_set:preview_ttl", "primary")],
-        [B("📣 proof channel", "x_set:proof_channel", "primary"),
+        [B(f"📣 proof channels ({len(proof_targets())})", "x_prf", "primary"),
          B(f"🤖 auto post: {tick(get_s('proof_auto'))}", "x_tog:proof_auto", "success")],
+        [B("📝 proof footer", "x_set:proof_footer", "primary")],
         [B("😀 reaction emojis", "x_set:react_emojis", "primary")],
         [B(f"🆘 support under qr: {tick(get_s('qr_support'))}", "x_tog:qr_support", "success")],
         [B(f"🔒 protect content: {tick(get_s('protect'))}", "x_tog:protect", "success")],
         [B("🔙 admin menu", "x_menu", "danger")]))
+
+
+async def prf_view(ev):
+    ids = proof_targets()
+    lines = "\n".join(f"{i + 1}. <code>{esc(str(t))}</code>" for i, t in enumerate(ids)) or "none yet"
+    rows = [[B(f"🗑 remove {i + 1}: {str(t)[:22]}", f"x_prfd:{i}", "danger")] for i, t in enumerate(ids)]
+    rows += [[B("➕ add proof channel", "x_set:proof_channel", "success")], [B("🔙 back", "x_settings", "danger")]]
+    await show(ev, f"📣 <b>proof channels</b> ({len(ids)})\n\napproved purchases are posted in <b>all</b> these channels.\n\n{lines}",
+               kb(*rows))
+
+
+@adm.callback_query(F.data == "x_prf")
+async def x_prf(c: CallbackQuery):
+    await prf_view(c)
+    await c.answer()
+
+
+@adm.callback_query(F.data.startswith("x_prfd:"))
+async def x_prfd(c: CallbackQuery):
+    ids = proof_targets()
+    i = int(c.data.split(":")[1])
+    if 0 <= i < len(ids):
+        ids.pop(i)
+        set_s("proof_channel", ",".join(str(t) for t in ids))
+    await prf_view(c)
+    await c.answer(sc("removed"))
 
 
 @adm.callback_query(F.data == "x_pay")
@@ -4334,7 +4507,8 @@ SET_HINT = {
     "gemini_key": "Google Gemini API key (free at aistudio.google.com/apikey) - backup screenshot reader. send 0 to remove",
     "log_manual": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "log_auto": "channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
-    "proof_channel": "proof channel id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
+    "proof_channel": "add a proof channel: id (-100...) or @username, bot must be admin there. you can also forward any post from the channel. you can add more than one. send 0 to remove ALL",
+    "proof_footer": "extra text shown at the bottom of every proof post (max 500 chars). bold / links are kept. send 0 to remove",
     "react_emojis": "send up to 3 emojis separated by space, e.g.  👍 🔥 ❤️",
     "log_stars": "channel id (-100...) or @username for STARS payment logs, bot must be admin there. you can also forward any post from the channel. send 0 to remove",
     "utr_help_text": "text shown when user taps 'What is UTR?' - or send a https:// link to open it instead. send 0 for default",
@@ -4348,7 +4522,8 @@ async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
     if val == "0":
         set_s(key, "")
         await state.clear()
-        return await show(m, "✅ log channel removed.", back_for(key))
+        return await show(m, "✅ all proof channels removed." if key == "proof_channel" else "✅ log channel removed.",
+                          back_for(key))
     fchat = getattr(getattr(m, "forward_origin", None), "chat", None)
     if fchat:
         target = fchat.id
@@ -4373,8 +4548,14 @@ async def set_log_channel(m: Message, state: FSMContext, key: str, val: str):
     except Exception as e:
         return await show(m, "❌ could not post in that channel. add the bot as <b>admin</b> there "
                              f"(with post permission) and try again.\n<code>{esc(str(e))[:150]}</code>")
-    set_s(key, str(tm.chat.id))
     await state.clear()
+    if key == "proof_channel":                              # list me add (ek se zyada channel)
+        ids = [str(t) for t in proof_targets()]
+        if str(tm.chat.id) not in ids:
+            ids.append(str(tm.chat.id))
+        set_s(key, ",".join(ids))
+        return await show(m, f"✅ proof channel added. total: {len(ids)}", back_for(key))
+    set_s(key, str(tm.chat.id))
     await show(m, f"✅ {label} channel saved.", back_for(key))
 
 
@@ -4395,6 +4576,8 @@ def back_for(key):
         return kb([B("🔙 back", "x_stars", "danger")])
     if key == "backup_channel":
         return kb([B("🔙 back", "x_bk", "danger")])
+    if key == "proof_channel":
+        return kb([B("🔙 back", "x_prf", "danger")])
     return kb([B("🔙 back", "x_pay" if key in PAY_KEYS else "x_settings", "danger")])
 
 
@@ -4418,6 +4601,18 @@ async def got_setting(m: Message, state: FSMContext):
         return await set_log_channel(m, state, key, val)
     if not val:
         return
+    if key == "proof_footer":
+        if val == "0":
+            set_s(key, "")
+            await state.clear()
+            return await show(m, "✅ proof footer removed.", back_for(key))
+        h = (getattr(m, "html_text", None) or val).strip()
+        if _plain_len(h) > 500:
+            return await show(m, "❌ too long. max 500 characters:")
+        set_s(key, h)
+        await state.clear()
+        return await show(m, "✅ proof footer saved. it will be added at the bottom of every proof post:\n\n" + h,
+                          back_for(key))
     if key in ("manual_qr", "manual_qr2"):
         if key == "manual_qr2" and val == "0":
             set_s(key, "")
