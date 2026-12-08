@@ -1024,14 +1024,34 @@ def _pclean(t):
     return t.strip(" ,;:|()[]{}\"'•·")
 
 
-def proof_reveals(words, upis, amount, utr):
-    """words: [{t,x,y,w,h,ln}] -> [(x,y,w,h,frac)] jo hissa saaf rahega.
-    Sirf: shop ki UPI id, payment amount, date/time, UTR ke pehle aadhe digits. Baaki sab blur hoga."""
-    out = []
+# label / UI words jo saaf rehne chahiye (private nahi). Koi bhi aur word (naam, number, id...) marker se dhaka jata hai.
+_SAFE_WORDS = set("""
+to from by paid pay paying debited credited credit debit sent send received receive money successfully successful
+success transaction transactions transfer transferred details detail id upi ref reference no number num utr rrn
+banking name bank account status completed complete payment payments of on at the and in for your you view history
+again split expense share receipt contact support powered secure securely with fingerprint enjoy safer up activate now
+rupees rupee only one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen
+seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand lakh crore
+phonepe paytm gpay google bhim amazon upi total amount date time scan qr code app message note remarks pending failed
+reference id's txn order a an is are was as it this that be new help home back done ok close more less
+balance cashback cash back offers offer rewards reward settings menu refresh copy report problem issue check request
+requests pay again recent recents split bills bill recharge sale deal deals shop store buy get free off today
+beneficiary sender receiver remitter utr's ifsc branch debited's holder mobile merchant paymentid seamless
+axis yes hdfc sbi icici kotak union canara pnb idfc federal indusind airtel india post bandhan rbl baroda central
+""".split())
+_P_MASKED = re.compile(r"^[*xX\u2022\u00b7]{3,}[\w@.\-]*$")       # app ne khud mask kiya: ******6964@ptyes, XXXX2202
+
+
+def proof_covers(words, upis, amount, utr):
+    """words: [{t,x,y,w,h,ln}] -> ([(x,y,w,h)], anchors).
+    Marker SIRF private values par: naam, id/number, doosre UPI, UTR ka baaki aadha hissa, status-bar etc.
+    Saaf rehta hai: label words (Ref No, Transaction ID, UTR...), amount, date/time, shop ki UPI id, UTR ke pehle 6 digit.
+    anchors = kitne 'pakke' cheezein (UPI / UTR / amount) mili - 0 ho to image post nahi hogi."""
+    covers, anchors = [], 0
     if not words:
-        return out
-    hs = sorted(w["h"] for w in words)
-    med = hs[len(hs) // 2] or 1
+        return covers, anchors
+    hs_ = sorted(w["h"] for w in words)
+    med = hs_[len(hs_) // 2] or 1                       # normal text ki unchai (bade ad / logo text ko pehchanne ke liye)
     lines = {}
     for w in words:
         lines.setdefault(w["ln"], []).append(w)
@@ -1039,21 +1059,13 @@ def proof_reveals(words, upis, amount, utr):
         amt = float(amount)
     except Exception:
         amt = None
-
-    def _dt_line(tk):
-        return any(_P_MONTH.match(t.rstrip(".")) or _P_NUMDATE.match(t) or _P_AMPM.match(t) or
-                   (_P_TIME.match(t) and t[-2:].lower() in ("am", "pm")) for t in tk)
-    date_y = None                                   # amount (bina ₹ ke) hamesha date/time line ke upar hota hai
-    for ws in lines.values():
-        if _dt_line([_pclean(w["t"]) for w in ws]):
-            y = min(w["y"] for w in ws)
-            date_y = y if date_y is None else min(date_y, y)
+    amt_s = str(int(amt)) if amt is not None and amt == int(amt) else None
     for ws in lines.values():
         ws.sort(key=lambda w: w["x"])
         toks = [_pclean(w["t"]) for w in ws]
         n_ = len(ws)
-        full = [False] * n_
-        part = {}                                   # idx -> frac (UTR)
+        keep = [False] * n_
+        part = {}                                       # idx -> kitna hissa (0-1) saaf rahega (UTR)
         # 1) shop ki UPI id (1-3 tukdo me bante ho sakte hain)
         for i in range(n_):
             for n in (1, 2, 3):
@@ -1066,15 +1078,17 @@ def proof_reveals(words, upis, amount, utr):
                        (n == 1 or all(t.lower().strip(".") in u.lower() for t in toks[i:i + n]))
                        for u in upis if u):
                     for k in range(i, i + n):
-                        full[k] = True
+                        keep[k] = True
+                    anchors += 1
                     break
-        # 2) UTR = 12 digit (1-3 tukdo): pehle 6 digit saaf, baaki blur
+        # 2) 12 digit UTR / Ref No (1-3 tukdo): pehle 6 digit saaf, baaki marker
         for i in range(n_):
             for n in (1, 2, 3):
                 if i + n > n_ or not all(re.fullmatch(r"\d+", toks[k] or "x") for k in range(i, i + n)):
                     continue
                 if len("".join(toks[i:i + n])) != 12:
                     continue
+                anchors += 1
                 cum = 0
                 for k in range(i, i + n):
                     d = len(toks[k])
@@ -1085,49 +1099,62 @@ def proof_reveals(words, upis, amount, utr):
                         if fr > 0:
                             part[k] = fr
                     cum += d
-        # 3) amount
+        # 3) payment amount (₹ ko OCR kuch bhi padh sakta hai: 249, %49, ¥49 ...)
         for i in range(n_):
             raw = toks[i].lower()
             num = raw
             for c in _P_CUR:
                 num = num.replace(c, "")
             num = num.replace(",", "").replace("/-", "").strip(" .")
-            has_cur = any(c in raw for c in _P_CUR) or (i > 0 and toks[i - 1].lower().strip(".") in _P_CUR)
-            big = ws[i]["h"] >= 1.5 * med
             try:
                 v = float(num)
             except ValueError:
                 v = None
-            below = date_y is not None and ws[i]["y"] > date_y - 2        # date line ke neeche = amount nahi
-            if amt is not None and v is not None and abs(v - amt) < 0.001 and (has_cur or (big and not below)):
-                full[i] = True
-                if i > 0 and toks[i - 1].lower().strip(".") in _P_CUR:
-                    full[i - 1] = True
-            elif amt is not None and amt == int(amt) and ws[i]["h"] >= 2 * med and not below:
-                dg = re.sub(r"\D", "", toks[i])      # "₹1" ko OCR ne "71%" / "21" padh liya ho
-                if dg and dg.endswith(str(int(amt))) and len(dg) <= len(str(int(amt))) + 1:
-                    full[i] = True
-        # 4) date / time (sirf us line me jisme month / AM-PM / numeric date ho - phone ki status-bar ghadi nahi)
+            ok_amt = amt is not None and v is not None and abs(v - amt) < 0.001
+            if not ok_amt and amt_s:
+                dg = re.sub(r"\D", "", toks[i])
+                ok_amt = (bool(dg) and len(dg) <= len(amt_s) + 1 and dg.endswith(amt_s)
+                          and len(toks[i]) <= len(dg) + 2)
+            if ok_amt:
+                keep[i] = True
+                anchors += 1
+        # 4) date / time (sirf us line me jisme month / AM-PM / numeric date ho)
         has_dt = any(_P_MONTH.match(t.rstrip(".")) or _P_NUMDATE.match(t) or _P_AMPM.match(t) or
                      (_P_TIME.match(t) and t[-2:].lower() in ("am", "pm")) for t in toks)
         if has_dt:
             for i, t in enumerate(toks):
                 t2 = t.rstrip(".")
                 if _P_TIME.match(t) or _P_AMPM.match(t) or _P_NUMDATE.match(t) or _P_MONTH.match(t2):
-                    full[i] = True
+                    keep[i] = True
                 if _P_MONTH.match(t2):
                     if i > 0 and _P_DAY.match(toks[i - 1]):
-                        full[i - 1] = True
+                        keep[i - 1] = True
                     if i + 1 < n_ and (_P_YEAR.match(toks[i + 1]) or _P_DAY.match(toks[i + 1])):
-                        full[i + 1] = True
+                        keep[i + 1] = True
                         if _P_DAY.match(toks[i + 1]) and i + 2 < n_ and _P_YEAR.match(toks[i + 2]):
-                            full[i + 2] = True
+                            keep[i + 2] = True
+        # 5) label words + app ke apne masked values saaf; baaki sab par marker
         for i, w in enumerate(ws):
-            if full[i]:
-                out.append((w["x"], w["y"], w["w"], w["h"], 1.0))
-            elif i in part:
-                out.append((w["x"], w["y"], w["w"], w["h"], part[i]))
-    return out
+            t = toks[i]
+            low = re.sub(r"[^a-z']", "", t.lower())
+            if keep[i] or _P_MASKED.match(t) or (low and low == re.sub(r"[^a-z']", "", t.lower()) and
+                                                 not re.search(r"\d", t) and
+                                                 (low in _SAFE_WORDS or
+                                                  (len(low) >= 5 and difflib.get_close_matches(low, _SAFE_WORDS, 1, 0.82)))):
+                continue
+            if i in part:
+                if part[i] < 1.0:                        # UTR: sirf baaki aadha hissa
+                    covers.append((w["x"] + w["w"] * part[i], w["y"], w["w"] * (1 - part[i]), w["h"], True))
+                continue
+            if not re.search(r"[A-Za-z0-9@]", t):        # akela symbol / bullet: chhod do
+                continue
+            strong = bool(re.search(r"[A-Za-z0-9].*@|@.*[A-Za-z0-9]|\d", t))   # number / id / upi = hamesha marker
+            if strong and w.get("c", 100) < 40 and len(t) <= 3:
+                continue                                 # icon / graphic se bana chhota junk
+            if not strong and (w.get("c", 100) < 30 or w["h"] > 2.6 * med):
+                continue                                 # kam-confidence junk ya bade ad / logo ke akshar: private nahi
+            covers.append((w["x"], w["y"], w["w"], w["h"], strong))
+    return covers, anchors
 
 
 def _local_word_passes(data: bytes):
@@ -1154,7 +1181,8 @@ def _local_word_passes(data: bytes):
             if not t or conf < 0:
                 continue
             ws.append({"t": t, "x": d["left"][i] / sc_, "y": d["top"][i] / sc_, "w": d["width"][i] / sc_,
-                       "h": d["height"][i] / sc_, "ln": (d["block_num"][i], d["par_num"][i], d["line_num"][i])})
+                       "h": d["height"][i] / sc_, "ln": (d["block_num"][i], d["par_num"][i], d["line_num"][i]),
+                       "c": conf})
         passes.append(ws)
     return passes
 
@@ -1181,44 +1209,79 @@ async def _ocr_space_words(data: bytes):
     return [ws]
 
 
-def _render_blur(data: bytes, reveals) -> bytes:
-    """Poori image mosaic + gaussian blur; sirf reveals wale hisse original (saaf) wapas."""
-    from PIL import Image, ImageFilter
+def _render_mark(data: bytes, covers) -> bytes:
+    """Original screenshot jaisa ka waisa; sirf private values par safed marker (rounded box)."""
+    from PIL import Image, ImageDraw
     im = Image.open(io.BytesIO(data)).convert("RGB")
     W, H = im.size
-    blk = max(8, W // 40)
-    small = im.resize((max(1, W // blk), max(1, H // blk)), Image.BILINEAR)
-    out = small.resize((W, H), Image.NEAREST).filter(ImageFilter.GaussianBlur(max(4, W // 80)))
-    for x, y, w, h, frac in reveals:
-        x0 = max(0, int(x) - 3)
-        y0 = max(0, int(y) - 2)
-        x1 = min(W, int(x + w * frac) + 3)
-        y1 = min(H, int(y + h) + 2)
-        if x1 > x0 and y1 > y0:
-            out.paste(im.crop((x0, y0, x1, y1)), (x0, y0))
+    boxes = sorted(((x, y, x + w, y + h) for x, y, w, h in covers), key=lambda b: (round(b[1] / 6), b[0]))
+    merged = []                                     # ek hi line ke paas-paas boxes jodo (saaf dikhe)
+    for b_ in boxes:
+        if merged:
+            m = merged[-1]
+            hh = max(m[3] - m[1], b_[3] - b_[1])
+            same_line = min(m[3], b_[3]) - max(m[1], b_[1]) > 0.4 * hh
+            if same_line and b_[0] - m[2] < 0.9 * hh:
+                merged[-1] = [min(m[0], b_[0]), min(m[1], b_[1]), max(m[2], b_[2]), max(m[3], b_[3])]
+                continue
+        merged.append(list(b_))
+    d = ImageDraw.Draw(im)
+    for x0, y0, x1, y1 in merged:
+        px, py = max(3, (y1 - y0) * 0.25), max(2, (y1 - y0) * 0.18)
+        box = (max(0, x0 - px), max(0, y0 - py), min(W, x1 + px), min(H, y1 + py))
+        d.rounded_rectangle(box, radius=max(4, (y1 - y0) * 0.35), fill=(255, 255, 255), outline=(176, 176, 176))
     buf = io.BytesIO()
-    out.save(buf, "JPEG", quality=88)
+    im.save(buf, "JPEG", quality=90)
     return buf.getvalue()
+
+
+def _vote_covers(per_pass):
+    """per_pass: [[(x,y,w,h,strong)]]. Strong (number/id/upi) = kisi bhi pass me mila to marker.
+    Baaki text: kam se kam 2 passes me (ya 1 hi pass ho to usme) mile tabhi marker - OCR ki ek galti se label na dhake."""
+    quorum = 2 if len(per_pass) >= 3 else 1
+
+    def hit(c, other):
+        cx, cy = c[0] + c[2] / 2, c[1] + c[3] / 2
+        return any(o[0] - 2 <= cx <= o[0] + o[2] + 2 and o[1] - 2 <= cy <= o[1] + o[3] + 2 for o in other)
+    out = []
+    for pi, cs in enumerate(per_pass):
+        for c in cs:
+            if c[4]:
+                out.append(c[:4])
+                continue
+            votes = 1 + sum(1 for pj, oc in enumerate(per_pass) if pj != pi and hit(c, oc))
+            if votes >= quorum:
+                out.append(c[:4])
+    return out
 
 
 async def proof_image(raw: bytes, upis, amount, utr):
     """Privacy-safe proof screenshot (jpeg bytes) ya None (agar text safely detect na ho paye)."""
     data = _shrink(raw)
-    reveals = []
+    per_pass, anchors, nwords = [], 0, 0
+
+    def _collect(passes):
+        nonlocal anchors, nwords
+        for ws in passes:
+            c, a_ = proof_covers(ws, upis, amount, utr)
+            per_pass.append(c)
+            anchors = max(anchors, a_)
+            nwords = max(nwords, len(ws))
     try:
-        for ws in await asyncio.to_thread(_local_word_passes, data):
-            reveals += proof_reveals(ws, upis, amount, utr)
+        _collect(await asyncio.to_thread(_local_word_passes, data))
     except Exception as e:                           # tesseract nahi hai / fail
         log.info("proof local ocr: %s", e)
-    if not reveals:
+    if not anchors:
         try:
-            for ws in await _ocr_space_words(data):
-                reveals += proof_reveals(ws, upis, amount, utr)
+            per_pass.clear()
+            _collect(await _ocr_space_words(data))
         except Exception as e:
             log.warning("proof ocr.space fail: %s", e)
-    if not reveals:
+    covers = _vote_covers(per_pass)
+    # safety: text theek se padha hi nahi gaya to image post nahi karte (warna private cheez khuli reh sakti hai)
+    if not covers or not anchors or nwords < 8:
         return None
-    return await asyncio.to_thread(_render_blur, data, reveals)
+    return await asyncio.to_thread(_render_mark, data, covers)
 
 
 def proof_flag(mp) -> bool:
@@ -1248,7 +1311,6 @@ async def post_proof(mid) -> str:
     upi = slot_cfg(mp["slot"] or 1)["upi"]
     cap = (f"✅ <b>verified purchase</b>\n\n🛍 {esc(p['name'] if p else 'product')}\n💰 {inr(mp['amount'])}\n"
            f"🆔 user: <code>{mask_uid(mp['user_id'])}</code>\n🔢 utr: <code>{mask_utr(mp['utr'])}</code>\n"
-           + (f"🏦 paid to: <code>{esc(upi)}</code>\n" if upi else "")
            + f"🕒 {ist(mp['ts'], '%d %b %Y, %I:%M %p')}")
     img = None
     try:
