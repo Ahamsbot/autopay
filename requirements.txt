@@ -3,3 +3,4 @@ aiohttp
 qrcode
 pillow
 flask
+pymongo
